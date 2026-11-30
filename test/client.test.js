@@ -252,6 +252,7 @@ async function clientHarness(ids, { holdActions = false, injectSharedModel = fal
   const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
   const dom = render ? new JSDOM('<!doctype html><html><head></head><body></body></html>', { url:'http://localhost/' }) : null;
+  if (dom) dom.window.document.hasFocus = () => true;
   const resolvedStorage = storage === true ? dom?.window.localStorage : storage;
   Object.defineProperty(globalThis, 'localStorage', { value: resolvedStorage, configurable: true });
   if (dom) Object.defineProperty(globalThis, 'navigator', { value:dom.window.navigator, configurable:true });
@@ -1794,26 +1795,31 @@ test('installed stylesheet aligns wide shell bleed, wide backgrounds, symmetric 
     assert.equal(rootRule.style.getPropertyValue('background'), '');
     assert.equal(rootRule.style.getPropertyValue('user-select'), 'none');
 
+    const hostCls = (name) => `:is([class$="_${name}"],[class*="_${name} "])`;
+    const findHostRule = (selector) => rules.find((rule) => rule.selectorText?.replaceAll(', ', ',') === selector.replaceAll(', ', ','));
+
     assert.equal(findRule('html[data-t3-inbox-background="t3"] body')?.style.getPropertyValue('--t3i-sidebar-background'), '#fafafa');
     assert.equal(findRule('html[data-t3-inbox-background="t3"] body[data-ds-dark-theme]')?.style.getPropertyValue('--t3i-sidebar-background'), '#000000');
-    const sidebarBackgroundRule = rules.find((rule) => rule.style?.getPropertyValue('background-color') === 'var(--t3i-sidebar-background)');
+    const sidebarBackgroundRule = rules.find((rule) => rule.style?.getPropertyValue('background-color') === 'var(--t3i-sidebar-background)' && rule.selectorText?.includes('.t3i-root[data-wide="true"]'));
     assert.ok(sidebarBackgroundRule?.selectorText.includes('.t3i-root[data-wide="true"]'));
     assert.ok(sidebarBackgroundRule.selectorText.includes('.kB3qhq_root'));
-    assert.ok(sidebarBackgroundRule.selectorText.includes('.kB3qhq_topStrip'));
-    assert.ok(sidebarBackgroundRule.selectorText.includes('.kB3qhq_panelList'));
+    assert.ok(sidebarBackgroundRule.selectorText.includes('.wtg9ga_root'));
+    assert.ok(sidebarBackgroundRule.selectorText.includes('.hHd-Xa_root'));
+    assert.ok(sidebarBackgroundRule.selectorText.includes('_topStrip'));
+    assert.ok(sidebarBackgroundRule.selectorText.includes('_panelList'));
     assert.ok(!sidebarBackgroundRule.selectorText.includes('="host"'));
 
-    const regionRule = findRule('html[data-t3-inbox="wide"] .kB3qhq_regionArea');
+    const regionRule = findHostRule(`html[data-t3-inbox="wide"] ${hostCls('regionArea')}`);
     assert.equal(regionRule?.style.getPropertyValue('flex'), '1');
     assert.equal(regionRule?.style.getPropertyValue('min-height'), '0');
     assert.equal(regionRule?.style.getPropertyValue('margin'), '0 calc(-1 * var(--dsh-sidebar-inline-padding, 8px)) -6px');
     assert.equal(regionRule?.style.getPropertyValue('padding'), '0');
 
-    const scrollRegionRule = findRule('html[data-t3-inbox="wide"] .kB3qhq_scrollRegion');
+    const scrollRegionRule = findHostRule(`html[data-t3-inbox="wide"] ${hostCls('scrollRegion')}`);
     assert.equal(scrollRegionRule?.style.getPropertyValue('margin'), '0 calc(-1 * var(--dsh-sidebar-inline-padding, 8px)) -6px');
     assert.equal(scrollRegionRule?.style.getPropertyValue('container-type'), 'normal');
 
-    const scrollAreaRule = findRule('html[data-t3-inbox="wide"] .kB3qhq_scrollArea');
+    const scrollAreaRule = findHostRule(`html[data-t3-inbox="wide"] ${hostCls('scrollArea')}`);
     assert.equal(scrollAreaRule?.style.getPropertyValue('display'), 'flex');
     assert.equal(scrollAreaRule?.style.getPropertyValue('flex-direction'), 'column');
     assert.equal(scrollAreaRule?.style.getPropertyValue('flex'), '1');
@@ -1821,42 +1827,43 @@ test('installed stylesheet aligns wide shell bleed, wide backgrounds, symmetric 
     assert.equal(scrollAreaRule?.style.getPropertyValue('margin'), '0');
     assert.equal(scrollAreaRule?.style.getPropertyValue('overflow'), 'hidden');
 
-    const nestedRegionRule = findRule('html[data-t3-inbox="wide"] .kB3qhq_scrollRegion .kB3qhq_regionArea');
+    const nestedRegionRule = findHostRule(`html[data-t3-inbox="wide"] ${hostCls('scrollRegion')} ${hostCls('regionArea')}`);
     assert.equal(nestedRegionRule?.style.getPropertyValue('flex'), '1');
     assert.equal(nestedRegionRule?.style.getPropertyValue('min-height'), '0');
     assert.equal(nestedRegionRule?.style.getPropertyValue('margin'), '0');
 
-    const hiddenChromeRule = rules.find((rule) => rule.selectorText?.includes('.kB3qhq_newSessionRow') && rule.selectorText?.includes('.kB3qhq_scrollFade'));
+    const hiddenChromeRule = rules.find((rule) => rule.selectorText?.includes('_newSessionRow') && rule.selectorText?.includes('_scrollFade'));
     assert.ok(hiddenChromeRule);
-    assert.equal(hiddenChromeRule.selectorText?.includes('.kB3qhq_logoRow'), false);
+    assert.equal(hiddenChromeRule.selectorText?.includes('_logoRow'), false);
     assert.equal(hiddenChromeRule.style.getPropertyValue('display'), 'none');
 
-    const topStripRule = findRule('html[data-t3-inbox="wide"] .kB3qhq_topStrip');
+    const topStripRule = findHostRule(`html[data-t3-inbox="wide"] ${hostCls('topStrip')}`);
     assert.equal(topStripRule?.style.getPropertyValue('height'), '44px');
     assert.equal(topStripRule?.style.getPropertyValue('padding'), '6px 12px 0');
 
-    const inlineLogoRule = findRule('html[data-t3-inbox="wide"] .kB3qhq_topStrip + .kB3qhq_logoRow');
+    const inlineLogoRule = findHostRule(`html[data-t3-inbox="wide"] ${hostCls('topStrip')} + ${hostCls('logoRow')}`);
     assert.equal(inlineLogoRule?.style.getPropertyValue('height'), '44px');
     assert.equal(inlineLogoRule?.style.getPropertyValue('margin'), '-44px calc(44px - var(--dsh-sidebar-inline-padding, 8px)) 0 calc(88px - var(--dsh-sidebar-inline-padding, 8px))');
     assert.equal(inlineLogoRule?.style.getPropertyValue('padding'), '6px 0 0');
 
-    const fullscreenLogoRule = findRule('html[data-t3-inbox="wide"][data-fullscreen] .kB3qhq_topStrip + .kB3qhq_logoRow');
+    const fullscreenLogoRule = findHostRule(`html[data-t3-inbox="wide"][data-fullscreen] ${hostCls('topStrip')} + ${hostCls('logoRow')}`);
     assert.equal(fullscreenLogoRule?.style.getPropertyValue('margin'), '-44px calc(12px - var(--dsh-sidebar-inline-padding, 8px)) 0 calc(48px - var(--dsh-sidebar-inline-padding, 8px))');
 
-    assert.equal(findRule('html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brand')?.style.getPropertyValue('container-type'), 'inline-size');
-    assert.equal(findRule('html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandMark')?.style.getPropertyValue('display'), 'none');
-    const brandNameSvgRule = findRule('html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandName svg');
+    assert.equal(findHostRule(`html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brand')}`)?.style.getPropertyValue('container-type'), 'inline-size');
+    assert.equal(findHostRule(`html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandMark')}`)?.style.getPropertyValue('display'), 'inline-flex');
+    const brandNameSvgRule = findHostRule(`html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} svg`);
     assert.equal(brandNameSvgRule?.style.getPropertyValue('height'), '18px');
     assert.equal(brandNameSvgRule?.style.getPropertyValue('width'), 'auto');
     assert.equal(brandNameSvgRule?.style.getPropertyValue('overflow'), 'visible');
-    assert.equal(findRule('html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandName svg > rect')?.style.getPropertyValue('display'), 'none');
-    const badgeGroupRule = findRule('html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandName svg > g[clip-path*="badge"]');
+    assert.equal(findHostRule(`html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} svg > rect`)?.style.getPropertyValue('display'), 'none');
+    assert.equal(findHostRule(`html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} svg > g[clip-path*="whale"]`)?.style.getPropertyValue('display'), 'none');
+    const badgeGroupRule = findHostRule(`html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} svg > g[clip-path*="badge"]`);
     assert.equal(badgeGroupRule?.style.getPropertyValue('clip-path'), 'none');
     assert.equal(badgeGroupRule?.style.getPropertyValue('transform-box'), 'fill-box');
     assert.equal(badgeGroupRule?.style.getPropertyValue('transform'), 'translate(-5.5px, 2.3px) scale(1.24)');
-    assert.equal(findRule('html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandName svg > g[clip-path*="badge"] path')?.style.getPropertyValue('fill'), 'var(--dsw-alias-label-secondary)');
-    assert.equal(findRule('html[data-t3-inbox="wide"] body[data-ds-dark-theme] .kB3qhq_logoRow .kB3qhq_brandName svg > g[clip-path*="badge"] path')?.style.getPropertyValue('fill'), 'color-mix(in srgb, var(--dsw-alias-label-primary) 58%, transparent)');
-    assert.ok(style.textContent.includes('@container (max-width: 120px) { html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandMark { display:inline-flex; } html[data-t3-inbox="wide"] .kB3qhq_logoRow .kB3qhq_brandName { display:none; } }'));
+    assert.equal(findHostRule(`html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} svg > g[clip-path*="badge"] path`)?.style.getPropertyValue('fill'), 'var(--dsw-alias-label-secondary)');
+    assert.equal(findHostRule(`html[data-t3-inbox="wide"] body[data-ds-dark-theme] ${hostCls('logoRow')} ${hostCls('brandName')} svg > g[clip-path*="badge"] path`)?.style.getPropertyValue('fill'), 'color-mix(in srgb, var(--dsw-alias-label-primary) 58%, transparent)');
+    assert.ok(style.textContent.includes(`@container (max-width: 120px) { html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandMark')} { display:inline-flex; } html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} { display:none; } }`));
 
     const railIconRule = findRule('.t3i-root:not([data-wide="true"]) .t3i-icon-button');
     assert.equal(railIconRule?.style.getPropertyValue('width'), '36px');
@@ -6635,3 +6642,120 @@ test('batch review regressions: same-session undo, syncSnapshot failure toleranc
     env.dispose();
   }
 });
+
+test('hash-agnostic sidebar shell rules, detached startup error toast, focus-aware unread, clock-skew openCard, and refresh toast dedup work cleanly', async () => {
+  const env = await clientHarness(['a', 'b'], { render: true, storage: true });
+  const oldActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  let mounted;
+  const originalWarn = console.warn;
+  console.warn = () => {};
+  const probes = [];
+  try {
+    mounted = await mountBrowser(env, { t: enTranslator(env) });
+
+    // 1. Hash-agnostic sidebar shell rules match .kB3qhq_*, .wtg9ga_*, .hHd-Xa_*, and any future hash without prefix collisions.
+    const styleText = document.querySelector('style[data-t3-inbox]')?.textContent ?? '';
+    assert.ok(styleText.includes('.t3i-unread-dot'));
+    assert.ok(styleText.includes('.t3i-rail-unread::after'));
+    for (const prefix of ['kB3qhq', 'wtg9ga', 'hHd-Xa', 'z9Q1a2']) {
+      const wrap = document.createElement('div');
+      wrap.className = `${prefix}_root extra-class`;
+      const logoRow = document.createElement('div');
+      logoRow.className = `${prefix}_logoRow`;
+      const brandMark = document.createElement('span');
+      brandMark.className = `${prefix}_brandMark`;
+      const brandIdentity = document.createElement('span');
+      brandIdentity.className = `${prefix}_brandIdentity`;
+      const brandName = document.createElement('span');
+      brandName.className = `${prefix}_brandName`;
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      const whaleGroup = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+      whaleGroup.setAttribute('clip-path', 'url(#dsh-wordmark-whale-clip)');
+      svg.append(whaleGroup);
+      brandName.append(svg);
+      logoRow.append(brandMark, brandIdentity, brandName);
+      const newSessionRow = document.createElement('div');
+      newSessionRow.className = `${prefix}_newSessionRow`;
+      const regionArea = document.createElement('div');
+      regionArea.className = `${prefix}_regionArea`;
+      wrap.append(logoRow, newSessionRow, regionArea);
+      document.body.append(wrap);
+      probes.push(wrap);
+
+      assert.equal(window.getComputedStyle(newSessionRow).display, 'none', `${prefix}_newSessionRow hidden in wide inbox`);
+      assert.equal(window.getComputedStyle(regionArea).minHeight, '0', `${prefix}_regionArea flex sizing applied`);
+      assert.equal(window.getComputedStyle(brandMark).display, 'inline-flex', `${prefix}_brandMark visible`);
+      assert.equal(window.getComputedStyle(brandIdentity).containerType, '', `${prefix}_brandIdentity must not match _brand`);
+      assert.equal(window.getComputedStyle(whaleGroup).display, 'none', `${prefix} embedded wordmark whale hidden`);
+    }
+
+    // 2. While snapshot is phase:'building' with no cards, host shell takeover stays inactive so native sidebar remains visible,
+    //    and startup refresh errors still surface via a detached alert toast until recovery.
+    const readyRemote = structuredClone(env.runtime.store.getSnapshot().remote);
+    await act(async () => {
+      env.runtime.store.set({ remote: { ...readyRemote, phase: 'building', cards: [] } });
+    });
+    assert.equal(document.documentElement.getAttribute('data-t3-inbox'), null);
+    assert.equal(Boolean(document.querySelector('[data-t3i-detached-toast="true"]')), false);
+    await act(async () => {
+      env.runtime.reportError('refresh', new Error('startup outage'));
+    });
+    const detachedToastText = document.querySelector('[data-t3i-detached-toast="true"] .t3i-toast[role="alert"]')?.textContent ?? '';
+    assert.match(detachedToastText, /Unable to refresh threads|暂时无法刷新会话/);
+    await act(async () => {
+      env.runtime.store.set({ remote: readyRemote, errorToast: null, actionError: null });
+    });
+    assert.equal(document.documentElement.getAttribute('data-t3-inbox'), 'wide');
+    assert.equal(Boolean(document.querySelector('[data-t3i-detached-toast="true"]')), false);
+
+    // 3. Blurred act(skipSync) must not mark active session visited; completions arriving while blurred stay Done until focus returns.
+    const cardA = () => env.runtime.store.getSnapshot().remote.cards.find((c) => c.sessionId === 'a');
+    window.dispatchEvent(new window.Event('blur'));
+    await act(async () => {
+      env.runtime.store.set({ visited: {} });
+    });
+    const cardBForAct = env.runtime.store.getSnapshot().remote.cards.find((c) => c.sessionId === 'b');
+    await act(async () => {
+      await env.runtime.act(cardBForAct, 'settle', { skipSync: true });
+    });
+    assert.equal(env.runtime.store.getSnapshot().visited?.a, undefined, 'blurred act(skipSync) must not mark active session visited');
+    const futureTime = Date.now() + 60_000;
+    const snapWithNewA = structuredClone(env.runtime.store.getSnapshot().remote);
+    const targetA = snapWithNewA.cards.find((c) => c.sessionId === 'a');
+    targetA.newResult = true;
+    targetA.result = { seq: 99, time: futureTime, reason: { kind: 'completed' } };
+    snapWithNewA.revision += 1;
+    await act(async () => {
+      env.emitSnapshot(snapWithNewA);
+      await new Promise((resolve) => setImmediate(resolve));
+    });
+    assert.equal(env.runtime.isUnread(cardA()), true, 'blurred window preserves Done on active session');
+    await act(async () => {
+      window.dispatchEvent(new window.Event('focus'));
+    });
+    assert.equal(env.runtime.isUnread(cardA()), false, 'returning focus clears Done even when result.time is ahead of Date.now()');
+
+    // 4. openCard clears unread even when server result.time is slightly ahead of local Date.now().
+    const cardB = env.runtime.store.getSnapshot().remote.cards.find((c) => c.sessionId === 'b');
+    const skewedB = { ...cardB, newResult: true, result: { seq: 100, time: Date.now() + 30_000, reason: { kind: 'completed' } } };
+    await act(async () => {
+      env.runtime.openCard(skewedB);
+    });
+    assert.equal(env.runtime.isUnread(skewedB), false);
+
+    // 5. Identical refresh errors reuse existing errorToast.id instead of replaying toast animation.
+    await act(async () => { env.runtime.reportError('refresh', new Error('first failure')); });
+    const firstId = env.runtime.store.getSnapshot().errorToast?.id;
+    assert.ok(firstId);
+    await act(async () => { env.runtime.reportError('refresh', new Error('second failure')); });
+    assert.equal(env.runtime.store.getSnapshot().errorToast?.id, firstId);
+  } finally {
+    for (const node of probes) node.remove();
+    console.warn = originalWarn;
+    if (mounted) await act(async () => { mounted.root.unmount(); });
+    globalThis.IS_REACT_ACT_ENVIRONMENT = oldActEnvironment;
+    env.dispose();
+  }
+});
+
