@@ -7,6 +7,7 @@ import { foldProgress, initialProgress } from '../lib/model.js';
 import * as sharedModel from '../lib/model.js';
 import React, { act } from 'react';
 import { createPortal } from 'react-dom';
+import { Context as CordisContext } from '@deepseek-ai/cordis';
 import { JSDOM } from 'jsdom';
 
 let cachedClientDefinition = null;
@@ -55,7 +56,7 @@ async function hostHarness(ids) {
   return { host, table };
 }
 
-async function clientHarness(ids, { holdActions = false, injectSharedModel = false, render = false, nativeMenus = false, openContextMenus = false, shortcuts = false, storage = undefined, renameSession = null, searchSessions = null, archiveSession = null, globalPanels = true, hostPanels = [] } = {}) {
+async function clientHarness(ids, { holdActions = false, injectSharedModel = false, render = false, nativeMenus = false, openContextMenus = false, shortcuts = false, storage = undefined, renameSession = null, sessionsUsing = null, searchSessions = null, archiveSession = null, globalPanels = true, hostPanels = [] } = {}) {
   const { host, table } = await hostHarness(ids);
   const panel = source({ activePanelId: null });
   const sessions = source({ byId: { [ids[0]]: { id: ids[0], retainedBy: { mainView: 1 } } } });
@@ -147,6 +148,7 @@ async function clientHarness(ids, { holdActions = false, injectSharedModel = fal
     },
     sessions: {
       list: sessions,
+      ...(typeof sessionsUsing === 'function' ? { using: sessionsUsing } : {}),
       ...(typeof renameSession === 'function' ? { manager: { rename: renameSession } } : {}),
       ...(typeof searchSessions === 'function' ? { search: searchSessions } : {}),
     },
@@ -6830,6 +6832,598 @@ test('DSH 0.3.0 sessionStatus feeds pendingInteraction, running overlay, unread 
       await env.runtime.markUnread(cardB);
     });
     assert.deepEqual(markCalls, [{ sessionId: 'b', unread: true }]);
+  } finally {
+    if (mounted) await act(async () => { mounted.root.unmount(); });
+    globalThis.IS_REACT_ACT_ENVIRONMENT = oldActEnvironment;
+    env.dispose();
+  }
+});
+
+test('v0.2.7 DSH 0.3.0 settings lookup, void shortcut invoke, scrollRegion specificity, and public sessions.using rename', async () => {
+  // 1. DSH 0.3.0-rc.5 sidebar.settings omits children['settings.section'] (moved to settings.section.view Factory).
+  const env = await clientHarness(['a'], { render: true, shortcuts: true });
+  const oldActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  let mounted;
+  try {
+    const v03Opened = [];
+    const legacyOpened = [];
+    let useLegacyAlso = false;
+    const origEntries = env.ctx.slots.entries;
+    env.ctx.slots.entries = (key) => {
+      if (key !== 'sidebar.settings') return origEntries(key);
+      const v03Entry = {
+        children: { 'settings.launcher': {}, 'settings.section.icon': {} },
+        store: { create: () => ({ actions: { open: () => v03Opened.push('default'), openSection: (id) => v03Opened.push(id) } }) },
+      };
+      if (!useLegacyAlso) return [v03Entry];
+      const legacyEntry = {
+        children: { 'settings.section': {} },
+        store: { create: () => ({ actions: { open: () => legacyOpened.push('default'), openSection: (id) => legacyOpened.push(id) } }) },
+      };
+      return [v03Entry, legacyEntry];
+    };
+
+    assert.equal(env.runtime.openInboxSettings({ editSnooze: true }), true);
+    assert.deepEqual(v03Opened, ['t3-inbox-threads']);
+    assert.equal(env.runtime.store.getSnapshot().editSnoozeShortcuts, true);
+
+    // Without settings.open registered, openSettings() falls back to openHostSettings() on 0.3.0 shape.
+    assert.equal(await env.runtime.openSettings(), true);
+    assert.deepEqual(v03Opened, ['t3-inbox-threads', 'default']);
+
+    // When a 0.2.2 entry declaring children['settings.section'] is also present, it is preferred.
+    useLegacyAlso = true;
+    assert.equal(env.runtime.openInboxSettings(), true);
+    assert.deepEqual(legacyOpened, ['t3-inbox-threads']);
+    assert.equal(env.runtime.openHostSettings(), true);
+    assert.deepEqual(legacyOpened, ['t3-inbox-threads', 'default']);
+
+    // 2. ShortcutRegistry.invoke returning void (DSH 0.3.0-rc.5) succeeds, while 'blocked'/'pass' report failure.
+    let voidInvokeCount = 0;
+    const origInvoke = env.ctx.shortcuts.registry.invoke;
+    env.shortcuts.registerCommand({
+      id: 'settings.open',
+      label: () => 'Settings',
+      aliases: ['settings'],
+      resolve: () => ({ status: 'handled', run: () => {} }),
+    });
+    env.ctx.shortcuts.registry.invoke = (id) => {
+      if (id === 'settings.open') { voidInvokeCount += 1; return undefined; }
+      return origInvoke(id);
+    };
+    assert.equal(await env.runtime.openSettings(), true);
+    assert.equal(voidInvokeCount, 1);
+
+    env.ctx.shortcuts.registry.invoke = () => ({ status: 'pass' });
+    assert.equal(await env.runtime.openSettings(), false);
+
+    // 3. CSS .scrollRegion rule beats DSH 0.3.0-rc.5's (0,3,0) `.root:not(.collapsed) .scrollRegion { container-type: size }`.
+    const style = document.querySelector('style[data-t3-inbox]');
+    const hostCss = document.createElement('style');
+    hostCss.textContent = '.hHd-Xa_root:not(.hHd-Xa_collapsed) .hHd-Xa_scrollRegion { container-type: size; }';
+    document.head.prepend(hostCss);
+    if (style) document.head.append(style);
+    const rootEl = document.createElement('div');
+    rootEl.className = 'hHd-Xa_root';
+    const scrollRegionEl = document.createElement('div');
+    scrollRegionEl.className = 'hHd-Xa_scrollRegion';
+    rootEl.append(scrollRegionEl);
+    document.body.append(rootEl);
+
+    mounted = await mountBrowser(env, { t: enTranslator(env) });
+    await act(async () => { env.runtime.noteWide(true); });
+    const scrollRegionRules = [...(style?.sheet?.cssRules ?? [])].filter((r) => r.selectorText?.includes('_scrollRegion') && !r.selectorText?.includes('_regionArea'));
+    assert.equal(scrollRegionRules.length >= 2, true);
+    assert.equal(scrollRegionRules[0].style.getPropertyValue('container-type'), 'normal');
+    assert.equal(scrollRegionRules[0].style.getPropertyPriority('container-type'), 'important');
+    assert.equal(scrollRegionRules[1].selectorText.includes('_root'), true);
+    assert.equal(scrollRegionRules[1].style.getPropertyValue('container-type'), 'normal');
+    assert.equal(scrollRegionRules[1].style.getPropertyPriority('container-type'), 'important');
+    assert.equal(scrollRegionEl.matches(scrollRegionRules[1].selectorText), true);
+    assert.equal(window.getComputedStyle(scrollRegionEl).getPropertyValue('container-type'), 'normal');
+  } finally {
+    if (mounted) await act(async () => { mounted.root.unmount(); });
+    globalThis.IS_REACT_ACT_ENVIRONMENT = oldActEnvironment;
+    env.dispose();
+  }
+
+  // 4. renameSession prefers public ctx.sessions.using(...) over private manager.rename, with 0.2.2 fallback.
+  const usingCalls = [];
+  const managerCalls = [];
+  const v03RenameEnv = await clientHarness(['a'], { renameSession: async (id, title) => { managerCalls.push({ id, title }); return { ok: true }; } });
+  try {
+    v03RenameEnv.ctx.sessions.using = async (id, options, operation) => {
+      usingCalls.push({ id, options });
+      return operation({
+        binding: {
+          session: {
+            rename: async (title) => {
+              usingCalls[usingCalls.length - 1].title = title;
+              return { ok: true };
+            },
+          },
+        },
+      });
+    };
+    const cardA = v03RenameEnv.runtime.store.getSnapshot().remote.cards[0];
+    const res = await v03RenameEnv.runtime.renameSession(cardA, 'Renamed via using');
+    assert.equal(res?.ok, true);
+    assert.deepEqual(usingCalls, [{ id: 'a', options: { source: 'workspaceOperation' }, title: 'Renamed via using' }]);
+    assert.deepEqual(managerCalls, []);
+
+    // Fallback when ctx.sessions.using is absent (DSH 0.2.2).
+    delete v03RenameEnv.ctx.sessions.using;
+    const legacyRes = await v03RenameEnv.runtime.renameSession(cardA, 'Renamed via manager');
+    assert.equal(legacyRes?.ok, true);
+    assert.deepEqual(managerCalls, [{ id: 'a', title: 'Renamed via manager' }]);
+  } finally {
+    v03RenameEnv.dispose();
+  }
+
+  // Also verify renameSession is enabled when ONLY ctx.sessions.using exists (no private manager at all).
+  const onlyCalls = [];
+  const usingOnlyEnv = await clientHarness(['a'], {
+    sessionsUsing: async (id, opts, op) => op({
+      binding: {
+        session: {
+          rename: async (title) => {
+            onlyCalls.push({ id, opts, title });
+            return { ok: true };
+          },
+        },
+      },
+    }),
+  });
+  try {
+    assert.equal(typeof usingOnlyEnv.runtime.renameSession, 'function');
+    const cardA = usingOnlyEnv.runtime.store.getSnapshot().remote.cards[0];
+    const res = await usingOnlyEnv.runtime.renameSession(cardA, 'Public Only');
+    assert.equal(res?.ok, true);
+    assert.deepEqual(onlyCalls, [{ id: 'a', opts: { source: 'workspaceOperation' }, title: 'Public Only' }]);
+  } finally {
+    usingOnlyEnv.dispose();
+  }
+});
+
+test('v0.2.7 settle/snooze clear native unread and rail badge, subagent/side walk parentId, and sessionStatus bridge survives unmount and hook flips', async () => {
+  const env = await clientHarness(['a', 'b', 'c'], { render: true, storage: true, shortcuts: true });
+  const oldActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  let mounted;
+  try {
+    const statusSource = source(new Map([
+      ['b', { running: false, pendingInteraction: undefined, completionUnread: true, completionFailed: false }],
+      ['c', { running: false, pendingInteraction: undefined, completionUnread: true, completionFailed: false }],
+    ]));
+    const markCalls = [];
+    const readingReady = source(true);
+    const nativeStatus = {
+      getSnapshot: statusSource.getSnapshot,
+      subscribe: statusSource.subscribe,
+      readingReady,
+      mark: async (sessionId, unread) => { markCalls.push({ sessionId, unread }); },
+    };
+    const useSessionStatusHook = (selector) => React.useSyncExternalStore(
+      statusSource.subscribe,
+      () => selector(statusSource.getSnapshot()),
+      () => selector(statusSource.getSnapshot()),
+    );
+    env.ctx.uiSession = { sessionStatus: nativeStatus };
+    const futureVisit = Date.now() + 60_000;
+    env.runtime.markVisited('a', futureVisit);
+    env.runtime.markVisited('b', futureVisit);
+    env.runtime.markVisited('c', futureVisit);
+
+    // 1. Mount initially WITHOUT useSessionStatus prop, then flip to function and back to null — zero Rules of Hooks errors.
+    mounted = await mountBrowser(env, { t: enTranslator(env), useSessionStatus: null });
+    assert.equal(document.querySelector('.t3i-item[data-session-id="b"]')?.getAttribute('data-unread'), 'true');
+    await act(async () => {
+      mounted.root.render(React.createElement(env.browser.component, { ...browserProps(env), t: enTranslator(env), useSessionStatus: useSessionStatusHook }));
+    });
+    assert.equal(document.querySelector('.t3i-item[data-session-id="b"]')?.getAttribute('data-unread'), 'true');
+    await act(async () => {
+      mounted.root.render(React.createElement(env.browser.component, { ...browserProps(env), t: enTranslator(env), useSessionStatus: null }));
+    });
+    assert.equal(document.querySelector('.t3i-item[data-session-id="b"]')?.getAttribute('data-unread'), 'true');
+
+    // 2. Settling 'b' and snoozing 'c' mark native sessionStatus read AND suppress stale nativeUnread immediately (before native snapshot updates).
+    const cardB = env.runtime.store.getSnapshot().remote.cards.find((item) => item.sessionId === 'b');
+    const cardC = env.runtime.store.getSnapshot().remote.cards.find((item) => item.sessionId === 'c');
+    await act(async () => {
+      await env.runtime.act(cardB, 'settle');
+      await env.runtime.act(cardC, 'snooze', { until: new Date(Date.now() + 3_600_000).toISOString() });
+    });
+    assert.deepEqual(markCalls, [
+      { sessionId: 'b', unread: false },
+      { sessionId: 'c', unread: false },
+    ]);
+
+    // Expand Settled and Snoozed shelves — neither row shows stale unread dot/attribute even while statusSource still has completionUnread:true.
+    await act(async () => {
+      env.runtime.toggleShelf('settled');
+      env.runtime.toggleShelf('snoozed');
+    });
+    assert.equal(document.querySelector('.t3i-item[data-session-id="b"]')?.getAttribute('data-unread'), null);
+    assert.equal(document.querySelector('.t3i-item[data-session-id="c"]')?.getAttribute('data-unread'), null);
+
+    // Collapsed 56px rail badge excludes Settled & Snoozed cards (a is read, b is settled, c is snoozed -> 0 unread).
+    await act(async () => {
+      mounted.root.render(React.createElement(env.browser.component, { ...browserProps(env), t: enTranslator(env), wide: false, useSessionStatus: null }));
+    });
+    assert.equal(Boolean(document.querySelector('.t3i-rail-unread')), false);
+    await act(async () => {
+      mounted.root.render(React.createElement(env.browser.component, { ...browserProps(env), t: enTranslator(env), wide: true, useSessionStatus: null }));
+    });
+
+    // Once native sessionStatus drops to false and later becomes true again (e.g. new completion), unread resumes cleanly.
+    await act(async () => {
+      statusSource.set(new Map([
+        ['b', { running: false, pendingInteraction: undefined, completionUnread: false, completionFailed: false }],
+        ['c', { running: false, pendingInteraction: undefined, completionUnread: false, completionFailed: false }],
+      ]));
+    });
+    await act(async () => {
+      statusSource.set(new Map([
+        ['b', { running: false, pendingInteraction: undefined, completionUnread: true, completionFailed: false }],
+      ]));
+    });
+    assert.equal(document.querySelector('.t3i-item[data-session-id="b"]')?.getAttribute('data-unread'), 'true');
+
+    // 3. Unmount InboxBrowser (simulate Native Workspaces View) while native sessionStatus transitions true -> false on 'a'.
+    await act(async () => {
+      env.runtime.markVisited('a', 0);
+      statusSource.set(new Map([
+        ['a', { running: false, pendingInteraction: undefined, completionUnread: true, completionFailed: false }],
+      ]));
+    });
+    assert.equal(document.querySelector('.t3i-item[data-session-id="a"]')?.getAttribute('data-unread'), 'true');
+
+    await act(async () => {
+      mounted.root.unmount();
+      mounted = null;
+      env.runtime.setMode('native');
+    });
+    // Native read transition happens while InboxBrowser is unmounted!
+    statusSource.set(new Map([
+      ['a', { running: false, pendingInteraction: undefined, completionUnread: false, completionFailed: false }],
+    ]));
+
+    // Switch back to Inbox and remount: 'a' must NOT show stale Done / data-unread.
+    env.runtime.setMode('inbox');
+    mounted = await mountBrowser(env, { t: enTranslator(env), useSessionStatus: null });
+    assert.equal(document.querySelector('.t3i-item[data-session-id="a"]')?.getAttribute('data-unread'), null);
+
+    // 4. Viewing a /side or subagent session walks parentId to keep parent root card 'a' current across InboxBrowser, store, orderedSessionIds, and shortcuts.
+    await act(async () => {
+      env.sessions.set({
+        byId: {
+          a: { id: 'a', origin: 'user', retainedBy: {} },
+          'sub-1': { id: 'sub-1', origin: 'subagent', parentId: 'a', retainedBy: {} },
+          'side-1': { id: 'side-1', origin: 'side', parentId: 'sub-1', retainedBy: { mainView: 1 } },
+        },
+      });
+    });
+    assert.equal(env.runtime.store.getSnapshot().currentSessionId, 'a');
+    assert.equal(document.querySelector('.t3i-item[data-session-id="a"] .t3i-row')?.getAttribute('aria-current'), 'page');
+    assert.equal(env.runtime.orderedSessionIds()[0], 'a');
+
+    // Keyboard pin shortcut targets parent card 'a' while viewing side-1!
+    const pinOutcome = env.shortcuts.dispatch('t3inbox.thread.pin');
+    assert.equal(pinOutcome?.status, 'handled');
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    assert.equal(env.workspaces.getSnapshot().pinnedSessionIds.includes('a'), true);
+
+    // Cycle guard: malformed parentId cycle does not hang.
+    await act(async () => {
+      env.sessions.set({
+        byId: {
+          cyc1: { id: 'cyc1', origin: 'side', parentId: 'cyc2', retainedBy: { mainView: 1 } },
+          cyc2: { id: 'cyc2', origin: 'subagent', parentId: 'cyc1', retainedBy: {} },
+        },
+      });
+    });
+    assert.equal(typeof env.runtime.store.getSnapshot().currentSessionId, 'string');
+  } finally {
+    if (mounted) await act(async () => { mounted.root.unmount(); });
+    globalThis.IS_REACT_ACT_ENVIRONMENT = oldActEnvironment;
+    env.dispose();
+  }
+
+  // 5. Standalone props.useSessionStatus works without ctx.uiSession and survives null <-> function flips.
+  const propOnlyEnv = await clientHarness(['a'], { render: true, storage: true });
+  const oldAct2 = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  let mounted2;
+  try {
+    const propStatusSource = source(new Map([
+      ['a', { running: false, pendingInteraction: undefined, completionUnread: true, completionFailed: false }],
+    ]));
+    const propHook = (selector) => React.useSyncExternalStore(
+      propStatusSource.subscribe,
+      () => selector(propStatusSource.getSnapshot()),
+      () => selector(propStatusSource.getSnapshot()),
+    );
+    propOnlyEnv.runtime.markVisited('a', Date.now() + 60_000);
+    mounted2 = await mountBrowser(propOnlyEnv, { t: enTranslator(propOnlyEnv), useSessionStatus: null });
+    assert.equal(document.querySelector('.t3i-item[data-session-id="a"]')?.getAttribute('data-unread'), null);
+    await act(async () => {
+      mounted2.root.render(React.createElement(propOnlyEnv.browser.component, { ...browserProps(propOnlyEnv), t: enTranslator(propOnlyEnv), useSessionStatus: propHook }));
+    });
+    assert.equal(document.querySelector('.t3i-item[data-session-id="a"]')?.getAttribute('data-unread'), 'true');
+    await act(async () => {
+      mounted2.root.render(React.createElement(propOnlyEnv.browser.component, { ...browserProps(propOnlyEnv), t: enTranslator(propOnlyEnv), useSessionStatus: null }));
+    });
+    assert.equal(document.querySelector('.t3i-item[data-session-id="a"]')?.getAttribute('data-unread'), null);
+  } finally {
+    if (mounted2) await act(async () => { mounted2.root.unmount(); });
+    globalThis.IS_REACT_ACT_ENVIRONMENT = oldAct2;
+    propOnlyEnv.dispose();
+  }
+});
+
+test('v0.2.7 real Cordis Context proxy boots cleanly without uiSession inject and attaches/detaches uiSession.sessionStatus dynamically', async () => {
+  const env = await clientHarness(['a', 'b'], { render: true });
+  const root = new CordisContext();
+  const cordisErrors = [];
+  root.on('internal/error', (err) => cordisErrors.push(err?.message ?? String(err)));
+  const cordisRegs = [];
+  const cordisMenus = [];
+  const cordisSlots = {
+    inject: (_key, cb) => cb(),
+    register: (options, component) => {
+      const entry = { options, component };
+      cordisRegs.push(entry);
+      return () => { const idx = cordisRegs.indexOf(entry); if (idx >= 0) cordisRegs.splice(idx, 1); };
+    },
+    entries: (key) => cordisRegs.filter((entry) => entry.options?.name === key),
+    entriesOfSlot: (key) => cordisRegs.filter((entry) => entry.options?.name === key),
+    subscribe: () => () => {},
+  };
+  const cordisShortcuts = {
+    platform: 'macos',
+    runtime: 'desktop',
+    catalog: source([]),
+    register: () => () => {},
+    observeFixedInput: () => () => {},
+  };
+  const cordisContextMenus = {
+    register: (menu) => {
+      cordisMenus.push(menu);
+      return () => { const idx = cordisMenus.indexOf(menu); if (idx >= 0) cordisMenus.splice(idx, 1); };
+    },
+  };
+  try {
+    // Provide ONLY the 10 declared inject services + remote.t3Inbox (NO uiSession / uiSession.sessionStatus initially).
+    const serviceMap = {
+      slots: cordisSlots,
+      locale: env.ctx.locale,
+      layout: env.ctx.layout,
+      uiWorkspace: env.ctx.uiWorkspace,
+      remote: env.ctx.remote,
+      sessions: env.ctx.sessions,
+      workspaces: env.ctx.workspaces,
+      cordisInspect: { register: () => () => {} },
+      shortcuts: cordisShortcuts,
+      contextMenus: cordisContextMenus,
+      'remote.t3Inbox': env.remote,
+    };
+    for (const [name, svc] of Object.entries(serviceMap)) {
+      root.provide(name, svc);
+    }
+
+    const { z } = await import('zod');
+    const plugin = cachedClientDefinition.factory((id) => {
+      if (id === 'react') return React;
+      if (id === 'react-dom') return { createPortal };
+      if (id === 'zod') return { z };
+      throw new Error(`Unexpected Client require: ${id}`);
+    });
+
+    const fork = root.plugin(plugin);
+    for (let i = 0; i < 20 && !cordisRegs.some((e) => e.options?.name === 'settings.section') && cordisErrors.length === 0; i++) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.deepEqual(cordisErrors, []);
+    const settingsReg = cordisRegs.find((entry) => entry.options?.name === 'settings.section');
+    assert.equal(Boolean(settingsReg), true, 'Plugin booted cleanly under real Cordis Context proxy without uiSession');
+    const rt = settingsReg.options.inject().inbox;
+    for (let i = 0; i < 20 && !rt.store.getSnapshot().remote; i++) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.equal(Boolean(rt.store.getSnapshot().remote), true);
+
+    // In 0.2.2 mode (no uiSession.sessionStatus), t3inbox.unread menu renders without throwing on Cordis proxy.
+    const unreadReg = cordisMenus.find((reg) => reg.id === 't3inbox.unread');
+    assert.equal(unreadReg?.resolve({ sessionId: 'b' })?.length, 1);
+    assert.equal(rt.sessionStatusBridge.getSnapshot(), null);
+    assert.equal(Array.isArray(rt.orderedSessionIds()), true);
+
+    // Dynamically provide uiSession.sessionStatus on the real Cordis Context — bridge attaches & deduplicates menu.
+    const statusSource = source(new Map([
+      ['b', { running: false, pendingInteraction: undefined, completionUnread: true, completionFailed: false }],
+    ]));
+    const nativeStatus = {
+      getSnapshot: statusSource.getSnapshot,
+      subscribe: statusSource.subscribe,
+      readingReady: source(true),
+      mark: async () => {},
+    };
+    const providerFork = root.plugin({
+      apply(pCtx) {
+        pCtx.provide('uiSession.sessionStatus', nativeStatus);
+      },
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(rt.sessionStatusBridge.getSnapshot()?.get('b')?.completionUnread, true);
+    assert.equal(unreadReg?.resolve({ sessionId: 'b' })?.length, 0);
+
+    // Dispose uiSession.sessionStatus provider — bridge detaches cleanly without throwing.
+    providerFork.dispose();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(rt.sessionStatusBridge.getSnapshot(), null);
+    assert.equal(unreadReg?.resolve({ sessionId: 'b' })?.length, 1);
+    assert.deepEqual(cordisErrors, []);
+
+    fork.dispose();
+  } finally {
+    await root.dispose?.();
+    env.dispose();
+  }
+});
+
+test('v0.2.7 settle/snooze self-clear preserves Cmd+Z Undo and Done, restore/wake clear suppression, and cold prepare auto-settle avoids error toast', async () => {
+  const env = await clientHarness(['a', 'b', 'c'], { render: true, storage: true });
+  const oldActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  let mounted;
+  try {
+    const statusSource = source(new Map());
+    const markCalls = [];
+    const readingReady = source(true);
+    const nativeStatus = {
+      getSnapshot: statusSource.getSnapshot,
+      subscribe: statusSource.subscribe,
+      readingReady,
+      mark: async (sessionId, unread) => {
+        markCalls.push({ sessionId, unread });
+        const next = new Map(statusSource.getSnapshot());
+        next.set(sessionId, { running: false, pendingInteraction: undefined, completionUnread: unread, completionFailed: false });
+        statusSource.set(next);
+      },
+    };
+    env.ctx.uiSession = { sessionStatus: nativeStatus };
+    const futureVisit = Date.now() + 60_000;
+    env.runtime.markVisited('a', futureVisit);
+    env.runtime.markVisited('b', futureVisit);
+
+    mounted = await mountBrowser(env, { t: enTranslator(env), useSessionStatus: null });
+
+    // 1. Mark 'b' unread (sets Host unreadAt + native completionUnread=true), then Settle -> Undo.
+    const cardB0 = env.runtime.store.getSnapshot().remote.cards.find((item) => item.sessionId === 'b');
+    await act(async () => {
+      await env.runtime.markUnread(cardB0);
+    });
+    assert.equal(Boolean(env.runtime.store.getSnapshot().remote.cards.find((item) => item.sessionId === 'b')?.unreadAt), true);
+    assert.equal(statusSource.getSnapshot().get('b')?.completionUnread, true);
+    const visitedBeforeSettle = env.runtime.store.getSnapshot().visited.b ?? 0;
+
+    markCalls.length = 0;
+    const cardB1 = env.runtime.store.getSnapshot().remote.cards.find((item) => item.sessionId === 'b');
+    await act(async () => {
+      await env.runtime.act(cardB1, 'settle');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    assert.deepEqual(markCalls, [{ sessionId: 'b', unread: false }]);
+    assert.equal(statusSource.getSnapshot().get('b')?.completionUnread, false);
+    // Self-clear MUST NOT advance visited or fire clear-unread bumping revision!
+    assert.equal(env.runtime.store.getSnapshot().visited.b ?? 0, visitedBeforeSettle);
+    const settleUndo = env.runtime.store.getSnapshot().undo;
+    assert.equal(Boolean(settleUndo), true);
+    const revAfterSettle = env.runtime.store.getSnapshot().remote.cards.find((item) => item.sessionId === 'b')?.revision;
+    assert.equal(typeof revAfterSettle, 'number');
+
+    // Cmd+Z Undo succeeds cleanly (no stale error toast!) and restores Active + native unread + Done.
+    await act(async () => {
+      await env.runtime.undo(settleUndo);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    assert.equal(env.runtime.store.getSnapshot().errorToast, null);
+    assert.equal(env.runtime.store.getSnapshot().remote.cards.find((item) => item.sessionId === 'b')?.section, 'active');
+    assert.equal(markCalls.at(-1)?.sessionId, 'b');
+    assert.equal(markCalls.at(-1)?.unread, true);
+    assert.equal(statusSource.getSnapshot().get('b')?.completionUnread, true);
+    assert.equal(document.querySelector('.t3i-item[data-session-id="b"]')?.getAttribute('data-unread'), 'true');
+    assert.equal(document.querySelector('.t3i-item[data-session-id="b"] .t3i-status')?.textContent ?? '', 'Done');
+
+    // 2. Snooze unread 'c' (no unreadAt, only newResult + native completionUnread=true) -> Undo restores Done.
+    await act(async () => {
+      const next = new Map(statusSource.getSnapshot());
+      next.set('c', { running: false, pendingInteraction: undefined, completionUnread: true, completionFailed: false });
+      statusSource.set(next);
+    });
+    const visitedBeforeSnooze = env.runtime.store.getSnapshot().visited.c ?? 0;
+    markCalls.length = 0;
+    const cardC0 = env.runtime.store.getSnapshot().remote.cards.find((item) => item.sessionId === 'c');
+    await act(async () => {
+      await env.runtime.act(cardC0, 'snooze', { until: new Date(Date.now() + 3_600_000).toISOString() });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    assert.deepEqual(markCalls, [{ sessionId: 'c', unread: false }]);
+    assert.equal(env.runtime.store.getSnapshot().visited.c ?? 0, visitedBeforeSnooze);
+    const snoozeUndo = env.runtime.store.getSnapshot().undo;
+    await act(async () => {
+      await env.runtime.undo(snoozeUndo);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    assert.equal(env.runtime.store.getSnapshot().errorToast, null);
+    assert.equal(statusSource.getSnapshot().get('c')?.completionUnread, true);
+    assert.equal(document.querySelector('.t3i-item[data-session-id="c"]')?.getAttribute('data-unread'), 'true');
+    assert.equal(document.querySelector('.t3i-item[data-session-id="c"] .t3i-status')?.textContent ?? '', 'Done');
+
+    // 3. When readingReady is false, settle/snooze suppress stale nativeUnread while parked, and restore/wake clear suppression.
+    readingReady.set(false);
+    await act(async () => {
+      env.runtime.markVisited('b', futureVisit);
+      env.runtime.markVisited('c', futureVisit);
+      await env.runtime.act(env.runtime.store.getSnapshot().remote.cards.find((item) => item.sessionId === 'b'), 'settle');
+      await env.runtime.act(env.runtime.store.getSnapshot().remote.cards.find((item) => item.sessionId === 'c'), 'snooze', { until: new Date(Date.now() + 3_600_000).toISOString() });
+      env.runtime.toggleShelf('settled');
+      env.runtime.toggleShelf('snoozed');
+    });
+    assert.equal(document.querySelector('.t3i-item[data-session-id="b"]')?.getAttribute('data-unread'), null);
+    assert.equal(document.querySelector('.t3i-item[data-session-id="c"]')?.getAttribute('data-unread'), null);
+
+    await act(async () => {
+      await env.runtime.act(env.runtime.store.getSnapshot().remote.cards.find((item) => item.sessionId === 'b'), 'restore');
+      await env.runtime.act(env.runtime.store.getSnapshot().remote.cards.find((item) => item.sessionId === 'c'), 'wake');
+    });
+    assert.equal(document.querySelector('.t3i-item[data-session-id="b"]')?.getAttribute('data-unread'), 'true');
+    assert.equal(document.querySelector('.t3i-item[data-session-id="c"]')?.getAttribute('data-unread'), 'true');
+
+    // 4. Cold card whose prepare() auto-enrolls it as settled does not fire doomed act('settle') or error toast.
+    let actCalls = 0;
+    const origAct = env.remote.act;
+    env.remote.act = async (req, signal) => { actCalls += 1; return origAct(req, signal); };
+    env.remote.prepare = async ({ sessionId }) => {
+      const nextSnap = structuredClone(env.host.currentSnapshot);
+      nextSnap.revision += 1;
+      const target = nextSnap.cards.find((item) => item.sessionId === sessionId);
+      target.completeness = 'complete';
+      target.context = 'prepared-ctx';
+      target.section = 'settled';
+      target.settled = true;
+      target.canSettle = false;
+      env.host.currentSnapshot = nextSnap;
+      return { ok: true, value: { status: 'ready' } };
+    };
+    const makeCold = (sessionId) => {
+      const nextSnap = structuredClone(env.host.currentSnapshot);
+      nextSnap.revision += 1;
+      const target = nextSnap.cards.find((item) => item.sessionId === sessionId);
+      target.completeness = 'partial';
+      target.context = null;
+      target.section = 'active';
+      target.settled = false;
+      target.canSettle = true;
+      env.emitSnapshot(nextSnap);
+    };
+    await act(async () => { makeCold('b'); });
+    const coldB = env.runtime.store.getSnapshot().remote.cards.find((item) => item.sessionId === 'b');
+    const singleOutcome = await act(async () => env.runtime.act(coldB, 'settle'));
+    assert.equal(singleOutcome?.committed, true);
+    assert.equal(singleOutcome?.effect, 'noop');
+    assert.equal(actCalls, 0);
+    assert.equal(env.runtime.store.getSnapshot().errorToast, null);
+
+    await act(async () => { makeCold('c'); });
+    const coldC = env.runtime.store.getSnapshot().remote.cards.find((item) => item.sessionId === 'c');
+    await act(async () => { await env.runtime.actMany([coldC], 'settle'); });
+    assert.equal(actCalls, 0);
+    assert.equal(env.runtime.store.getSnapshot().errorToast, null);
   } finally {
     if (mounted) await act(async () => { mounted.root.unmount(); });
     globalThis.IS_REACT_ACT_ENVIRONMENT = oldActEnvironment;

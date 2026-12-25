@@ -2637,7 +2637,8 @@ window.__ModuleLoader__.load({
       html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('localBuildBrand')} { height:18px; }
       @container (max-width: 120px) { html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandMark')} { display:inline-flex; } html[data-t3-inbox="wide"] ${hostCls('logoRow')} ${hostCls('brandName')} { display:none; } }
       html[data-t3-inbox="wide"] ${hostCls('regionArea')} { flex:1; min-height:0; margin:0 calc(-1 * var(--dsh-sidebar-inline-padding, 8px)) -6px; padding:0; }
-      html[data-t3-inbox="wide"] ${hostCls('scrollRegion')} { margin:0 calc(-1 * var(--dsh-sidebar-inline-padding, 8px)) -6px; container-type:normal; }
+      html[data-t3-inbox="wide"] ${hostCls('scrollRegion')} { margin:0 calc(-1 * var(--dsh-sidebar-inline-padding, 8px)) -6px; container-type:normal !important; }
+      html[data-t3-inbox="wide"] ${hostCls('root')} ${hostCls('scrollRegion')} { container-type:normal !important; }
       html[data-t3-inbox="wide"] ${hostCls('scrollArea')} { display:flex; flex-direction:column; flex:1; min-height:0; margin:0; padding:0; overflow:hidden; }
       html[data-t3-inbox="wide"] ${hostCls('scrollArea')}::before,
       html[data-t3-inbox="wide"] ${hostCls('scrollArea')}::after { display:none !important; }
@@ -5580,6 +5581,24 @@ window.__ModuleLoader__.load({
       if (!sessionStatus || !sessionId) return null;
       return typeof sessionStatus.get === 'function' ? (sessionStatus.get(sessionId) ?? null) : (sessionStatus[sessionId] ?? null);
     }
+    function resolveCurrentRowSessionId(sessions) {
+      const byId = sessions?.byId;
+      if (!byId || typeof byId !== 'object') return null;
+      let session = Object.values(byId).find((item) => (item?.retainedBy?.mainView ?? 0) > 0);
+      if (!session) return null;
+      const seen = new Set();
+      while (
+        (session.origin === 'subagent' || session.origin === 'side')
+        && typeof session.parentId === 'string' && session.parentId
+        && !seen.has(session.id)
+      ) {
+        seen.add(session.id);
+        const parent = byId[session.parentId];
+        if (!parent) break;
+        session = parent;
+      }
+      return session.id ?? null;
+    }
     function localRunningOverlay(card, sessions, sessionStatus = null) {
       if (!card || !card.running) return card;
       const statusEntry = readStatusEntry(sessionStatus, card.sessionId);
@@ -5617,6 +5636,7 @@ window.__ModuleLoader__.load({
             snooze:null, snoozed:false, snoozeUntil:null,
             snoozeEffect:{ active:false, woke:false, deferExceptions:false, reason:'none' },
             woke:false, canSettle:false,
+            nativeUnread:false, manualUnread:false, newResult:false,
             ...(wasPinned ? { pinned:false } : {}),
           },
         };
@@ -5642,7 +5662,7 @@ window.__ModuleLoader__.load({
             section:'snoozed', settled:false, settledOverride:null, settledAt:null,
             snooze:{ ...(card.snooze ?? {}), until }, snoozed:true, snoozeUntil:until,
             snoozeEffect:{ active:true, woke:false, deferExceptions:true, reason:'snoozed' },
-            woke:false,
+            woke:false, nativeUnread:false, manualUnread:false, newResult:false,
           },
         };
       }
@@ -5739,12 +5759,13 @@ window.__ModuleLoader__.load({
       }
       return null;
     }
-    function enrichCard(card, workspaces, sessions, phase, applyPendingOverlay, applyRunningOverlay, optimisticCards = null, sessionStatus = null) {
+    function enrichCard(card, workspaces, sessions, phase, applyPendingOverlay, applyRunningOverlay, optimisticCards = null, sessionStatus = null, suppressedNativeUnread = null) {
       if (!card) return null;
       const pinnedIds = workspaces?.pinnedSessionIds ?? workspaces?.pinnedIds ?? [];
       const archivedIds = workspaces?.archivedSessionIds ?? [];
       const summary = sessions?.byId?.[card.sessionId];
       const statusEntry = readStatusEntry(sessionStatus, card.sessionId);
+      const nativeUnread = statusEntry?.completionUnread === true && !suppressedNativeUnread?.has?.(card.sessionId);
       const base = {
         ...card,
         pinned:pinnedIds.includes(card.sessionId),
@@ -5753,7 +5774,7 @@ window.__ModuleLoader__.load({
         workspaceTitle:workspaces?.items?.find((workspace) => workspace.workspaceId === card.workspaceId)?.title ?? card.workspaceTitle,
         canSettle:phase === 'ready' && card.canSettle,
         canSnooze:phase === 'ready' && card.canSnooze,
-        ...(statusEntry?.completionUnread === true ? { nativeUnread:true } : {}),
+        ...(nativeUnread ? { nativeUnread:true } : {}),
       };
       const overlay = typeof applyPendingOverlay === 'function' ? applyPendingOverlay : localPendingOverlay;
       const withPending = overlay(base, statusEntry?.pendingInteraction ?? summary?.pendingInteraction);
@@ -6740,6 +6761,19 @@ window.__ModuleLoader__.load({
         model.showArchive ? h('button',{type:'button',role:'menuitem',className:'t3i-context-item',disabled:!model.canArchive,onClick:() => { onClose(); runtime.clearSelection?.(); void runtime.archiveMany?.(model.archivableCards); }},t('archiveBatch',{count:model.archivableCards.length})) : null);
     }
 
+    const EMPTY_STATUS_SUBSCRIBE = () => () => {};
+    const EMPTY_STATUS_SNAPSHOT = () => null;
+    function SessionStatusPropRelay({ useSessionStatus, bridge }) {
+      const snapshot = useSessionStatus((value) => value);
+      React.useLayoutEffect(() => {
+        bridge?.setPropSnapshot?.(snapshot);
+      }, [bridge, snapshot]);
+      React.useEffect(() => () => {
+        bridge?.clearPropSnapshot?.();
+      }, [bridge]);
+      return null;
+    }
+
     function InboxBrowser(props) {
       const { wide, expandSidebar, useWorkspaces, usePanelInfo, useSessions, useSessionStatus = null, renderFactorySlot = null, t, inbox:runtime } = props;
       const view = useView(runtime);
@@ -6791,23 +6825,16 @@ window.__ModuleLoader__.load({
       const workspaces = useWorkspaces((value) => value);
       const panel = usePanelInfo((value) => value);
       const sessions = useSessions((value) => value);
-      const sessionStatus = typeof useSessionStatus === 'function' ? useSessionStatus((value) => value) : null;
-      const prevNativeUnreadRef = React.useRef(new Map());
-      React.useEffect(() => {
-        if (!sessionStatus || typeof sessionStatus.entries !== 'function') return;
-        const prev = prevNativeUnreadRef.current;
-        const next = new Map();
-        for (const [id, entry] of sessionStatus.entries()) {
-          const unread = entry?.completionUnread === true;
-          next.set(id, unread);
-          if (prev.get(id) === true && !unread) runtime.noteNativeRead?.(id);
-        }
-        for (const [id, wasUnread] of prev.entries()) {
-          if (wasUnread && !next.has(id)) runtime.noteNativeRead?.(id);
-        }
-        prevNativeUnreadRef.current = next;
-      }, [sessionStatus, runtime]);
-      const currentSessionId = Object.values(sessions?.byId ?? {}).find((session) => (session.retainedBy?.mainView ?? 0) > 0)?.id ?? null;
+      const statusBridge = runtime.sessionStatusBridge;
+      const sessionStatus = React.useSyncExternalStore(
+        statusBridge?.subscribe ?? EMPTY_STATUS_SUBSCRIBE,
+        statusBridge?.getSnapshot ?? EMPTY_STATUS_SNAPSHOT,
+        statusBridge?.getSnapshot ?? EMPTY_STATUS_SNAPSHOT,
+      );
+      const sessionStatusRelay = typeof useSessionStatus === 'function' && statusBridge
+        ? h(SessionStatusPropRelay, { useSessionStatus, bridge: statusBridge })
+        : null;
+      const currentSessionId = resolveCurrentRowSessionId(sessions);
       React.useLayoutEffect(() => runtime.noteWide(wide),[wide,runtime]);
       React.useEffect(() => runtime.notePanel(panel,currentSessionId),[panel,currentSessionId,runtime]);
       React.useEffect(() => {
@@ -6983,7 +7010,7 @@ window.__ModuleLoader__.load({
       },[newMenuOpen,closeNewMenu,placeNewMenu]);
       const applyPendingOverlay = React.useMemo(() => resolvePendingOverlay(), []);
       const applyRunningOverlay = React.useMemo(() => resolveRunningOverlay(), []);
-      const cards = useWorkingGrace((view.remote?.cards ?? []).map((card) => enrichCard(card, workspaces, sessions, view.remote?.phase, applyPendingOverlay, applyRunningOverlay, view.optimisticCards, sessionStatus)));
+      const cards = useWorkingGrace((view.remote?.cards ?? []).map((card) => enrichCard(card, workspaces, sessions, view.remote?.phase, applyPendingOverlay, applyRunningOverlay, view.optimisticCards, sessionStatus, runtime.suppressedNativeUnread)));
       const searchRef = React.useRef(null);
       const selectedIds = view.workspaceIds?.length ? view.workspaceIds : (view.workspaceId ? [view.workspaceId] : []);
       const selectedSet = new Set(selectedIds);
@@ -7673,9 +7700,14 @@ window.__ModuleLoader__.load({
           : selectedProjects.length > 1 ? h('span',{className:'t3i-scope-stack'},selectedProjects.slice(0,2).map((workspace) => h(Monogram,{key:workspace.workspaceId,card:projectCard(workspace)})))
             : h(Icon,{name:'filter',size:16}));
       if (!wide) {
-        const railUnreadCount = cards.filter((card) => !card.archived && (card.needsYou || runtime.isUnread(card))).length;
+        const railUnreadCount = cards.filter((card) =>
+          !card.archived
+          && card.section !== 'settled'
+          && !(isCardSnoozed(card) && !card.woke)
+          && (card.needsYou || runtime.isUnread(card))).length;
         const railLabel = railUnreadCount > 0 ? `${t('expandInbox')} (${railUnreadCount})` : t('expandInbox');
         return h('div',{className:'t3i-root'},
+          sessionStatusRelay,
           h('div',{className:'t3i-head'},
             h(ActionButton,{icon:'inbox',label:railLabel,className:railUnreadCount > 0 ? 't3i-rail-unread' : undefined,onClick:expandSidebar})),
           h(ErrorToast,{toast:view.errorToast,runtime,t}));
@@ -7803,6 +7835,7 @@ window.__ModuleLoader__.load({
                   : h('div',{className:'t3i-empty-contextual',role:'status'},h('p',null,t('noThreadsYet'))))),
         h(InboxFooter,{undo,panelsPosition:view.panelsPosition,globalPanels:view.globalPanels,activePanelId:panel?.activePanelId ?? null,renderFactorySlot,runtime,t}),
         h(ErrorToast,{toast:view.errorToast,runtime,t}),
+        sessionStatusRelay,
         batchMenu ? h(BatchContextMenu,{menu:batchMenu,runtime,t,onClose:() => setBatchMenu(null)}) : null,
         (customSnoozeCard || customSnoozeBatchCards.length > 0) ? h(CustomSnoozeModal,{
           count:customSnoozeBatchCards.length || 1,
@@ -8189,21 +8222,166 @@ window.__ModuleLoader__.load({
         };
         const pendingOverlay = resolvePendingOverlay();
         const runningOverlay = resolveRunningOverlay();
+        const getUiSession = () => {
+          if (typeof ctx.get === 'function') {
+            const fromGet = ctx.get('uiSession');
+            if (fromGet !== undefined) return fromGet;
+            if (ctx.fiber) return null;
+          }
+          try { return ctx.uiSession ?? null; } catch { return null; }
+        };
+        const getUiSessionStatus = () => {
+          if (typeof ctx.get === 'function') {
+            const direct = ctx.get('uiSession.sessionStatus');
+            if (direct !== undefined) return direct;
+            const ns = ctx.get('uiSession');
+            if (ns?.sessionStatus !== undefined) return ns.sessionStatus;
+            if (ctx.fiber) return null;
+          }
+          try { return ctx.uiSession?.sessionStatus ?? null; } catch { return null; }
+        };
+        const suppressedNativeUnread = new Set();
+        const selfClearingNativeUnread = new Set();
+        const createSessionStatusBridge = () => {
+          const listeners = new Set();
+          const prevNativeUnread = new Map();
+          let attachedSource = null;
+          let detachSource = null;
+          let propSnapshot = null;
+
+          const notify = () => {
+            for (const listener of [...listeners]) {
+              try { listener(); } catch {}
+            }
+          };
+
+          const reconcileUnread = (snapshot, { fireCallbacks = true } = {}) => {
+            const next = new Map();
+            if (snapshot && typeof snapshot.entries === 'function') {
+              for (const [id, entry] of snapshot.entries()) {
+                const unread = entry?.completionUnread === true;
+                next.set(id, unread);
+                if (!unread) suppressedNativeUnread.delete(id);
+                if (fireCallbacks && prevNativeUnread.get(id) === true && !unread) {
+                  if (!selfClearingNativeUnread.delete(id)) {
+                    runtime.noteNativeRead?.(id);
+                  }
+                }
+              }
+            }
+            for (const [id, wasUnread] of prevNativeUnread.entries()) {
+              if (wasUnread && !next.has(id)) {
+                suppressedNativeUnread.delete(id);
+                if (fireCallbacks && !selfClearingNativeUnread.delete(id)) {
+                  runtime.noteNativeRead?.(id);
+                }
+              }
+            }
+            prevNativeUnread.clear();
+            for (const [id, unread] of next.entries()) prevNativeUnread.set(id, unread);
+          };
+
+          const attach = (sourceObj) => {
+            if (sourceObj === attachedSource) return;
+            detachSource?.();
+            detachSource = null;
+            attachedSource = sourceObj && typeof sourceObj.getSnapshot === 'function' ? sourceObj : null;
+            if (attachedSource) {
+              reconcileUnread(attachedSource.getSnapshot(), { fireCallbacks: prevNativeUnread.size > 0 });
+              if (typeof attachedSource.subscribe === 'function') {
+                detachSource = attachedSource.subscribe(() => {
+                  if (!active) return;
+                  const nextSnap = attachedSource?.getSnapshot?.() ?? null;
+                  reconcileUnread(nextSnap, { fireCallbacks: true });
+                  notify();
+                });
+              }
+            }
+          };
+
+          const syncSource = ({ notifyOnChange = false } = {}) => {
+            const candidate = getUiSessionStatus();
+            if (candidate !== attachedSource) {
+              attach(candidate);
+              if (notifyOnChange) notify();
+              return true;
+            }
+            return false;
+          };
+
+          return {
+            syncSource,
+            getSnapshot() {
+              const candidate = getUiSessionStatus() ?? attachedSource;
+              if (candidate && typeof candidate.getSnapshot === 'function') {
+                return candidate.getSnapshot() ?? null;
+              }
+              return propSnapshot;
+            },
+            subscribe(listener) {
+              listeners.add(listener);
+              syncSource();
+              return () => { listeners.delete(listener); };
+            },
+            setPropSnapshot(nextSnap) {
+              const switched = syncSource();
+              if (attachedSource) {
+                if (switched) notify();
+                return;
+              }
+              if (Object.is(propSnapshot, nextSnap)) return;
+              propSnapshot = nextSnap ?? null;
+              reconcileUnread(propSnapshot, { fireCallbacks: true });
+              notify();
+            },
+            clearPropSnapshot() {
+              if (propSnapshot === null) return;
+              propSnapshot = null;
+              if (!attachedSource) notify();
+            },
+            dispose() {
+              detachSource?.();
+              detachSource = null;
+              attachedSource = null;
+              listeners.clear();
+              prevNativeUnread.clear();
+              selfClearingNativeUnread.clear();
+            },
+          };
+        };
+        const sessionStatusBridge = createSessionStatusBridge();
         const readSessionStatus = () => {
-          const status = ctx.uiSession?.sessionStatus?.getSnapshot?.();
+          sessionStatusBridge.syncSource();
+          const status = sessionStatusBridge.getSnapshot();
           if (status) return status;
-          const pendingMap = ctx.uiSession?.pendingInteractions?.getSnapshot?.();
+          const pendingService = typeof ctx.get === 'function' ? ctx.get('uiSession.pendingInteractions') : null;
+          const pendingMap = pendingService?.getSnapshot?.() ?? getUiSession()?.pendingInteractions?.getSnapshot?.();
           if (!pendingMap?.size) return null;
           const derived = new Map();
           for (const [id, pendingInteraction] of pendingMap) derived.set(id, { pendingInteraction });
           return derived;
+        };
+        const findHostSettingsActions = (method) => {
+          const entries = ctx.slots.entries?.('sidebar.settings') ?? [];
+          const ordered = [
+            ...entries.filter((entry) => entry?.children?.['settings.section']),
+            ...entries.filter((entry) => !entry?.children?.['settings.section']),
+          ];
+          for (const entry of ordered) {
+            if (typeof entry?.store?.create !== 'function') continue;
+            try {
+              const actions = entry.store.create()?.actions;
+              if (typeof actions?.[method] === 'function') return actions;
+            } catch { /* Ignore non-standard sidebar.settings occupants. */ }
+          }
+          return null;
         };
         let customSnoozeReturnFocus = null;
         const currentCard = (sessionId) => {
           const remote = store.getSnapshot().remote;
           const raw = remote?.cards?.find((item) => item.sessionId === sessionId) ?? null;
           if (!raw) return null;
-          return enrichCard(raw, ctx.workspaces?.list?.getSnapshot?.(), ctx.sessions?.list?.getSnapshot?.(), remote?.phase, pendingOverlay, runningOverlay, null, readSessionStatus());
+          return enrichCard(raw, ctx.workspaces?.list?.getSnapshot?.(), ctx.sessions?.list?.getSnapshot?.(), remote?.phase, pendingOverlay, runningOverlay, null, readSessionStatus(), suppressedNativeUnread);
         };
         const reportError = (kind, raw, opts = {}) => {
           if (raw) console.warn(`t3-inbox ${kind} failed:`, raw);
@@ -8242,6 +8420,7 @@ window.__ModuleLoader__.load({
         };
         const runtime = {
           store, shortcuts:ctx.shortcuts,
+          sessionStatusBridge, suppressedNativeUnread,
           locale:() => {
             const locale = ctx.locale.getLocale();
             return locale.active ?? locale.id ?? 'en';
@@ -8279,12 +8458,12 @@ window.__ModuleLoader__.load({
             const sessionsSnap = ctx.sessions?.list?.getSnapshot?.();
             const statusSnap = readSessionStatus();
             const panelSnap = ctx.layout?.panelInfo?.getSnapshot?.();
-            const rawCards = (snap.remote?.cards ?? []).map((card) => enrichCard(card, workspacesSnap, sessionsSnap, snap.remote?.phase, pendingOverlay, runningOverlay, snap.optimisticCards, statusSnap));
+            const rawCards = (snap.remote?.cards ?? []).map((card) => enrichCard(card, workspacesSnap, sessionsSnap, snap.remote?.phase, pendingOverlay, runningOverlay, snap.optimisticCards, statusSnap, suppressedNativeUnread));
             const selectedWorkspaces = snap.workspaceIds?.length ? snap.workspaceIds : (snap.workspaceId ? [snap.workspaceId] : []);
             const workspaceSet = new Set(selectedWorkspaces);
             const matching = rawCards.filter((card) => (workspaceSet.size === 0 || workspaceSet.has(card.workspaceId)) && (!card.archived || card.needsYou));
             const pKey = (panelSnap?.activePanelId ?? null) ?? snap.panelKey ?? 'conversation';
-            const activeId = pKey === 'conversation' ? (Object.values(sessionsSnap?.byId ?? {}).find((session) => (session.retainedBy?.mainView ?? 0) > 0)?.id ?? snap.currentSessionId ?? null) : null;
+            const activeId = pKey === 'conversation' ? (resolveCurrentRowSessionId(sessionsSnap) ?? snap.currentSessionId ?? null) : null;
             return visibleOrderedCards(matching, snap, activeId).orderedIds;
           },
           toggleSelect(sessionId) {
@@ -8361,7 +8540,15 @@ window.__ModuleLoader__.load({
             if (patch.visited) store.set(patch);
           },
           isUnread(card) {
-            if (card.manualUnread || card.nativeUnread) return true;
+            if (card.nativeUnread) return true;
+            if (card.manualUnread) {
+              const settledAfterMark = card.section === 'settled'
+                && Number.isFinite(card.settledAt)
+                && Number.isFinite(card.unreadAt)
+                && card.settledAt > card.unreadAt;
+              return !settledAfterMark;
+            }
+            if (isCardSnoozed(card) && !card.woke) return false;
             if (!card.newResult) return false;
             const completedAt = card.result?.time ?? card.sortAt;
             if (!Number.isFinite(completedAt)) return false;
@@ -8417,9 +8604,11 @@ window.__ModuleLoader__.load({
           },
           async markUnread(card) {
             if (!canMarkUnreadCard(card, false)) return { committed:false };
+            suppressedNativeUnread.delete(card.sessionId);
+            selfClearingNativeUnread.delete(card.sessionId);
             const completedAt = card.result?.time ?? card.sortAt ?? Date.now();
             runtime.markVisited(card.sessionId, Math.max(0, completedAt - 1));
-            const nativeStatus = ctx.uiSession?.sessionStatus;
+            const nativeStatus = getUiSessionStatus();
             if (nativeStatus?.readingReady?.getSnapshot?.() && typeof nativeStatus.mark === 'function') {
               void nativeStatus.mark(card.sessionId, true).catch(() => {});
             }
@@ -8446,12 +8635,14 @@ window.__ModuleLoader__.load({
             try { localStorage.setItem('dsh-t3-inbox:time-format', next); } catch {}
             store.set({ timeFormat:next, viewRevision:store.getSnapshot().viewRevision + 1 });
           },
-          renameSession:typeof ctx.sessions?.manager?.rename === 'function' ? async (card, title) => {
+          renameSession:(typeof ctx.sessions?.using === 'function' || typeof ctx.sessions?.manager?.rename === 'function') ? async (card, title) => {
             if (!card?.sessionId || typeof title !== 'string') return { ok:false };
             const trimmed = title.trim();
             if (!trimmed || trimmed === card.title) return { ok:true };
             try {
-              const result = await ctx.sessions.manager.rename(card.sessionId, trimmed);
+              const result = typeof ctx.sessions?.using === 'function'
+                ? await ctx.sessions.using(card.sessionId, { source:'workspaceOperation' }, (reference) => reference.binding.session.rename(trimmed))
+                : await ctx.sessions.manager.rename(card.sessionId, trimmed);
               if (result && result.ok === false) {
                 reportError('rename', result.error ?? result.reason ?? new Error('Rename failed'));
                 return result;
@@ -8484,6 +8675,7 @@ window.__ModuleLoader__.load({
             runtime.setMode(store.getSnapshot().mode === 'inbox' ? 'native' : 'inbox',options);
           },
           setMode(mode,{restoreFocus = false} = {}) {
+            sessionStatusBridge.syncSource();
             const nextMode = mode === 'native' ? 'native' : 'inbox';
             const current = store.getSnapshot();
             if (current.mode === nextMode) return;
@@ -8538,7 +8730,7 @@ window.__ModuleLoader__.load({
                 const modalElement = [...document.querySelectorAll('[data-shortcut-modal]')].at(-1);
                 const modal = modalElement ? (modalElement.getAttribute('data-shortcut-modal') || 'other') : null;
                 const outcome = registry.invoke(id, { source:'menu', target, region, modal });
-                if (outcome?.status === 'blocked') {
+                if (outcome?.status === 'blocked' || outcome?.status === 'pass') {
                   reportError('shortcut', outcome.reason, {unavailableKey});
                   return false;
                 }
@@ -8553,14 +8745,10 @@ window.__ModuleLoader__.load({
           },
           openHostSettings() {
             try {
-              const entries = ctx.slots.entries?.('sidebar.settings') ?? [];
-              for (const entry of entries) {
-                if (!entry.children?.['settings.section'] || typeof entry.store?.create !== 'function') continue;
-                const actions = entry.store.create()?.actions;
-                if (typeof actions?.open === 'function') {
-                  actions.open();
-                  return true;
-                }
+              const actions = findHostSettingsActions('open');
+              if (actions) {
+                actions.open();
+                return true;
               }
             } catch { /* The host may not expose the settings store. */ }
             return false;
@@ -8575,15 +8763,11 @@ window.__ModuleLoader__.load({
           },
           openInboxSettings({editSnooze = false} = {}) {
             try {
-              const entries = ctx.slots.entries?.('sidebar.settings') ?? [];
-              for (const entry of entries) {
-                if (!entry.children?.['settings.section'] || typeof entry.store?.create !== 'function') continue;
-                const actions = entry.store.create()?.actions;
-                if (typeof actions?.openSection === 'function') {
-                  actions.openSection(INBOX_SETTINGS_ID);
-                  store.set({editSnoozeShortcuts:editSnooze});
-                  return true;
-                }
+              const actions = findHostSettingsActions('openSection');
+              if (actions) {
+                actions.openSection(INBOX_SETTINGS_ID);
+                store.set({editSnoozeShortcuts:editSnooze});
+                return true;
               }
             } catch { /* The host may not expose the settings store. */ }
             return false;
@@ -8707,7 +8891,7 @@ window.__ModuleLoader__.load({
             }
           },
           async act(card,kind,extra={}) {
-            const { coParkingKeys = null, skipNavigation = false, skipSync = false, batchExpiresAt = null, collectUndo = null, pinnedOrderSnapshot: passedPinnedOrderSnapshot = undefined, silentError = false, undoKind = null, wasPinned: undoWasPinned = false, unsettledAtSnapshot = undefined, beforeSnapshot = null, optimisticEntry: prebuiltOptimistic = null, deferClearOptimistic = false, deferClearPending = false, ...wireExtra } = extra;
+            const { coParkingKeys = null, skipNavigation = false, skipSync = false, batchExpiresAt = null, collectUndo = null, pinnedOrderSnapshot: passedPinnedOrderSnapshot = undefined, silentError = false, undoKind = null, wasPinned: undoWasPinned = false, restoreNativeUnread = false, unsettledAtSnapshot = undefined, beforeSnapshot = null, optimisticEntry: prebuiltOptimistic = null, deferClearOptimistic = false, deferClearPending = false, ...wireExtra } = extra;
             if (store.getSnapshot().pendingActions[card.sessionId]) return { committed:false };
             let target = card;
             if (needsSilentPrepare(target)) {
@@ -8717,6 +8901,9 @@ window.__ModuleLoader__.load({
                 return { committed:false, error:null, errorOpts:{ status:'unavailable' } };
               }
               target = currentCard(card.sessionId) ?? target;
+              if (kind === 'settle' && target.section === 'settled' && !target.canSettle) {
+                return { committed:true, effect:'noop', revision:target.revision, operationId:null };
+              }
             }
             if (store.getSnapshot().pendingActions[target.sessionId]) return { committed:false };
             if (!target.context) {
@@ -8733,8 +8920,9 @@ window.__ModuleLoader__.load({
               const workspaceIds = snapState.workspaceIds?.length ? snapState.workspaceIds : (snapState.workspaceId ? [snapState.workspaceId] : []);
               const fallbackWorkspaceId = (workspaceIds.length === 1 ? workspaceIds[0] : undefined) || target.workspaceId || card.workspaceId || undefined;
               const sessionsSnap = ctx.sessions?.list?.getSnapshot?.();
+              const statusSnap = readSessionStatus();
               const scoped = (snapState.remote?.cards ?? [])
-                .map((candidate) => enrichCard(candidate, nativeWorkspaces, sessionsSnap, snapState.remote?.phase, pendingOverlay, runningOverlay, snapState.optimisticCards))
+                .map((candidate) => enrichCard(candidate, nativeWorkspaces, sessionsSnap, snapState.remote?.phase, pendingOverlay, runningOverlay, snapState.optimisticCards, statusSnap, suppressedNativeUnread))
                 .filter((candidate) => candidate && !candidate.archived && (!workspaceIds.length || workspaceIds.includes(candidate.workspaceId)));
               const searchQ = (snapState.search || '').trim();
               if (searchQ) {
@@ -8823,6 +9011,27 @@ window.__ModuleLoader__.load({
                 return { committed:false, error:raw, errorOpts:{status:answer.status} };
               }
               outcomeCommitted = true;
+              const wasNativeUnread = (kind === 'settle' || kind === 'snooze')
+                && readStatusEntry(readSessionStatus(), target.sessionId)?.completionUnread === true;
+              if (kind === 'settle' || kind === 'snooze') {
+                if (wasNativeUnread) suppressedNativeUnread.add(target.sessionId);
+                const nativeStatus = getUiSessionStatus();
+                if (nativeStatus?.readingReady?.getSnapshot?.() && typeof nativeStatus.mark === 'function') {
+                  if (wasNativeUnread) selfClearingNativeUnread.add(target.sessionId);
+                  void Promise.resolve(nativeStatus.mark(target.sessionId, false)).catch(() => {
+                    selfClearingNativeUnread.delete(target.sessionId);
+                  });
+                }
+              } else if (kind === 'restore' || kind === 'wake' || kind === 'undo') {
+                suppressedNativeUnread.delete(target.sessionId);
+                selfClearingNativeUnread.delete(target.sessionId);
+                if (kind === 'undo' && restoreNativeUnread) {
+                  const nativeStatus = getUiSessionStatus();
+                  if (nativeStatus?.readingReady?.getSnapshot?.() && typeof nativeStatus.mark === 'function') {
+                    void Promise.resolve(nativeStatus.mark(target.sessionId, true)).catch(() => {});
+                  }
+                }
+              }
               const postActCard = currentCard(target.sessionId);
               if (!skipSync && (!postActCard || postActCard.revision !== answer.revision)) {
                 await runtime.syncSnapshot();
@@ -8843,6 +9052,7 @@ window.__ModuleLoader__.load({
                   action:kind === 'snooze' ? 'Snoozed' : 'Settled',
                   kind,
                   wasPinned,
+                  ...(wasNativeUnread ? { wasNativeUnread:true } : {}),
                   pinnedOrderSnapshot:wasPinnedOrderSnapshot,
                   unsettledAtSnapshot:hasBeforeUnsettledAt ? (answer.receipt.before.unsettledAt ?? null) : (card.unsettledAt ?? target.unsettledAt ?? null),
                   ...(answer.receipt.before ? { beforeSnapshot:answer.receipt.before } : {}),
@@ -8905,11 +9115,15 @@ window.__ModuleLoader__.load({
             const collectedByIndex = new Array(unique.length);
             try {
               const coldTargets = unique.filter((card) => needsSilentPrepare(card));
+              const coldIds = new Set(coldTargets.map((card) => card.sessionId));
               if (coldTargets.length) {
                 await Promise.allSettled(coldTargets.map((card) => runtime.prepare(card)));
               }
               if (!active || lifetime.signal.aborted) return;
-              const prepared = unique.map((card) => currentCard(card.sessionId) ?? card);
+              const prepared = unique
+                .map((card) => currentCard(card.sessionId) ?? card)
+                .filter((card) => !(kind === 'settle' && coldIds.has(card.sessionId) && card.section === 'settled' && !card.canSettle));
+              if (!prepared.length) return;
               const usesBatchSequence = kind === 'settle' || kind === 'restore';
               const maxRestoreSortAt = kind === 'restore' ? Math.max(0, ...prepared.map((card) => localInboxSortTimestamp(card))) : 0;
               const baseNow = kind === 'restore'
@@ -9074,6 +9288,7 @@ window.__ModuleLoader__.load({
                     silentError:true,
                     undoKind:item.kind,
                     wasPinned:Boolean(item.wasPinned),
+                    restoreNativeUnread:Boolean(item.wasNativeUnread),
                     unsettledAtSnapshot:item.unsettledAtSnapshot,
                     beforeSnapshot:item.beforeSnapshot ?? null,
                     optimisticEntry:opt,
@@ -9199,7 +9414,7 @@ window.__ModuleLoader__.load({
         registerMenu('t3inbox.unread', 350, (card) => {
           if (!card || card.archived) return [];
           // DSH >=0.3.0 registers native session.read-state (Mark as unread / Mark as read); avoid duplicate menu item.
-          if (ctx.uiSession?.sessionStatus) return [];
+          if (getUiSessionStatus()) return [];
           const pending = Boolean(store.getSnapshot().pendingActions[card.sessionId]);
           return [{ id:'mark-unread', label:menuText('markUnread'), icon:{key:'t3inbox.unread'}, disabled:!canMarkUnreadCard(card, pending), run:() => { void runtime.markUnread(card); } }];
         });
@@ -9678,12 +9893,23 @@ window.__ModuleLoader__.load({
           },
         }),'t3-inbox: inspect provider');
         ctx.effect(() => {
+          sessionStatusBridge.syncSource();
+          return () => sessionStatusBridge.dispose();
+        },'t3-inbox: session status bridge');
+        if (typeof ctx.inject === 'function') {
+          ctx.inject(['uiSession.sessionStatus'], (scope) => {
+            sessionStatusBridge.syncSource({ notifyOnChange:true });
+            scope.effect(() => () => { sessionStatusBridge.syncSource({ notifyOnChange:true }); }, 't3-inbox: session status service');
+          });
+        }
+        ctx.effect(() => {
           const panelSource = ctx.layout.panelInfo;
           const sessionsSource = ctx.sessions.list;
           if (!panelSource?.subscribe || !panelSource?.getSnapshot || !sessionsSource?.subscribe || !sessionsSource?.getSnapshot) return;
           const reconcile = () => {
+            sessionStatusBridge.syncSource();
             const sessions = sessionsSource.getSnapshot();
-            const sessionId = Object.values(sessions?.byId ?? {}).find((session) => (session.retainedBy?.mainView ?? 0) > 0)?.id ?? null;
+            const sessionId = resolveCurrentRowSessionId(sessions);
             runtime.notePanel(panelSource.getSnapshot(),sessionId);
           };
           const offPanel = panelSource.subscribe(reconcile);

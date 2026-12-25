@@ -5,7 +5,7 @@
 [English](README.md) | 简体中文
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.2.6-1b4ed8.svg)](package.json)
+[![Version](https://img.shields.io/badge/version-0.2.7-1b4ed8.svg)](package.json)
 [![npm 月下载量](https://img.shields.io/npm/dm/dsh-t3-inbox)](https://www.npmjs.com/package/dsh-t3-inbox)
 [![DeepSeek Harness](https://img.shields.io/badge/dsh-%3E%3D0.2.2--rc.1-0f1115.svg)](package.json)
 
@@ -131,7 +131,7 @@ npm audit --omit=dev
 - `typert.js`：严格 Typert Host 契约注册。
 - `client.js`：客户端 Remote 挂载、侧栏 React UI、原生右键菜单、全局快捷键、悬浮提示与设置页组件。
 - `locale/*.json`：8 语言包清单元数据。
-- `test/`：模型、协议、DOM/React（`jsdom`，严格限制 512MB 堆）与并发单元测试（共 167 条）。
+- `test/`：模型、协议、DOM/React（`jsdom`，严格限制 512MB 堆）与并发单元测试（共 178 条）。
 
 ## 相关项目
 

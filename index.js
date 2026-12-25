@@ -40,6 +40,15 @@ function projectionTitle(value) {
   if (value && typeof value === 'object' && typeof value.title === 'string' && value.title.trim()) return value.title;
   return null;
 }
+function projectedString(value) {
+  return typeof value === 'string' && value.trim() ? value : null;
+}
+function projectedDirectoryHost(value) {
+  if (value && typeof value === 'object' && typeof value.id === 'string' && value.id.trim()) {
+    return { id: value.id, cwd: typeof value.cwd === 'string' ? value.cwd : '' };
+  }
+  return null;
+}
 function stable(value) {
   if (Array.isArray(value)) return `[${value.map(stable).join(',')}]`;
   if (value && typeof value === 'object') return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stable(value[key])}`).join(',')}}`;
@@ -96,6 +105,7 @@ export default class T3InboxService extends TypertRemoteService {
     this.generation = randomUUID();
     this.contextSecret = randomUUID();
     this.pending = new Map();
+    this.trackedQuestionCallIds = new Map();
     this.ownerEpochs = new Map();
     this.followers = new Set();
     this.memberCache = new Map();
@@ -179,7 +189,9 @@ export default class T3InboxService extends TypertRemoteService {
     const onRequest = (kind, request, next) => {
       const sessionId = request.agent?.id;
       if (!sessionId) return next();
-      const callId = kind === 'approval' ? request.callId : request.wait?.callId;
+      const callId = kind === 'approval'
+        ? request.callId
+        : (request.wait?.callId ?? request.timeout?.id ?? request.callId);
       /* ask_user_question may carry plan-review as Approval even on the question waterfall. */
       const trackedKind = (request.questions ?? []).some(isApprovalQuestionIntent) ? 'approval' : kind;
       const release = trackPending(sessionId, trackedKind, callId ? {
@@ -190,36 +202,45 @@ export default class T3InboxService extends TypertRemoteService {
       return Promise.resolve().then(next).finally(release);
     };
     ctx.on('approval/request', (request, next) => onRequest('approval', request, next));
-    // Legacy waterfall name — current UserQuestionService.ask has no waterfall; kept for compat.
     ctx.on('user-questions/request', (request, next) => onRequest('question', request, next));
-    // Real ask seam: wrap userQuestions.ask so product question cards mark needsYou / Input.
-    // Optional — ask has no waterfall; Client pendingInteraction overlay is the other half.
-    // Synthesize identity (T3 allows Snooze during user_input; Host canSnooze needs continuity).
+    // Optional ask seam: wrap userQuestions.ask (restored on dispose via ctx.effect) so
+    // blocking questions without wait/timeout callId still get continuity identity for Snooze.
     const userQuestions = ctx.get?.('userQuestions') ?? ctx.userQuestions;
     if (userQuestions?.ask) {
-      const originalAsk = userQuestions.ask.bind(userQuestions);
-      userQuestions.ask = async (request) => {
-        const sessionId = request?.agent?.id;
-        if (!sessionId) return originalAsk(request);
-        /* ask() may nest questions under several keys depending on seam version. */
-        const questionItems = [
-          ...(Array.isArray(request?.questions) ? request.questions : []),
-          ...(Array.isArray(request?.payload?.questions) ? request.payload.questions : []),
-          ...(request?.question ? [request.question] : []),
-        ];
-        const kind = questionItems.some(isApprovalQuestionIntent) ? 'approval' : 'question';
-        const callId = request?.wait?.callId ?? request?.callId ?? request?.id
-          ?? hash(request.questions ?? { sessionId, at: Date.now() });
-        const identity = kind === 'question' ? {
-          sessionId,
-          generation: this.generation,
-          continuityKey: `${sessionId}:${this.ownerEpochs.get(sessionId) ?? 'initial'}:${callId}`,
-          contentVersion: hash(request.questions ?? callId),
-        } : null;
-        const release = trackPending(sessionId, kind, identity);
-        try { return await originalAsk(request); }
-        finally { release(); }
-      };
+      ctx.effect(() => {
+        const hadOwnAsk = Object.hasOwn(userQuestions, 'ask');
+        const rawAsk = userQuestions.ask;
+        const originalAsk = rawAsk.bind(userQuestions);
+        const wrapped = async (request) => {
+          const sessionId = request?.agent?.id;
+          if (!sessionId) return originalAsk(request);
+          /* ask() may nest questions under several keys depending on seam version. */
+          const questionItems = [
+            ...(Array.isArray(request?.questions) ? request.questions : []),
+            ...(Array.isArray(request?.payload?.questions) ? request.payload.questions : []),
+            ...(request?.question ? [request.question] : []),
+          ];
+          const kind = questionItems.some(isApprovalQuestionIntent) ? 'approval' : 'question';
+          const callId = request?.wait?.callId ?? request?.timeout?.id ?? request?.callId ?? request?.id
+            ?? hash(request.questions ?? { sessionId, at: Date.now() });
+          const identity = kind === 'question' ? {
+            sessionId,
+            generation: this.generation,
+            continuityKey: `${sessionId}:${this.ownerEpochs.get(sessionId) ?? 'initial'}:${callId}`,
+            contentVersion: hash(request.questions ?? callId),
+          } : null;
+          const release = trackPending(sessionId, kind, identity);
+          try { return await originalAsk(request); }
+          finally { release(); }
+        };
+        userQuestions.ask = wrapped;
+        return () => {
+          if (userQuestions.ask === wrapped) {
+            if (hadOwnAsk) userQuestions.ask = rawAsk;
+            else delete userQuestions.ask;
+          }
+        };
+      }, 't3-inbox: wrap userQuestions.ask');
     }
     for (const item of ctx.typertGateway.getPendingRemoteEvents()) {
       const kind = item.event === 'approval/request' ? 'approval' : item.event === 'user-questions/request' ? 'question' : 'other';
@@ -232,19 +253,75 @@ export default class T3InboxService extends TypertRemoteService {
       if (change.domain === DOMAIN || change.domain === SETTINGS_DOMAIN) this.requestRefresh();
     });
     ctx.on('session/event', (session, event) => {
+      if (event.type === 'workspace-root/change') {
+        this.memberCache.delete(session.id);
+        this.scheduleCardRefresh(session.id);
+        return;
+      }
+      if (event.type === 'tool/call') {
+        if (event.data?.name !== 'ask_user_question') return;
+        const callId = event.data?.callId;
+        if (typeof callId === 'string' && callId) {
+          this.trackedQuestionCallIds ??= new Map();
+          let calls = this.trackedQuestionCallIds.get(session.id);
+          if (!calls) { calls = new Set(); this.trackedQuestionCallIds.set(session.id, calls); }
+          if (calls.size >= 32) calls.delete(calls.values().next().value);
+          calls.add(callId);
+        }
+        this.memberCache.delete(session.id);
+        this.scheduleCardRefresh(session.id);
+        return;
+      }
+      if (event.type === 'tool/result') {
+        const callId = event.data?.message?.toolCallId ?? event.data?.callId ?? null;
+        const calls = this.trackedQuestionCallIds?.get(session.id);
+        const matchedCall = Boolean(callId && calls?.has(callId));
+        if (matchedCall) {
+          calls.delete(callId);
+          if (calls.size === 0) this.trackedQuestionCallIds.delete(session.id);
+        }
+        const prior = this.memberCache.get(session.id);
+        const snapshotHasQuestion = Boolean(
+          this.currentSnapshot?.cards?.find?.((card) => card.sessionId === session.id)?.members?.[0]?.userQuestions?.active?.length,
+        );
+        const hasTrackedQuestion = matchedCall || Boolean(
+          prior?.userQuestions?.active?.length
+          || snapshotHasQuestion
+          || [...(this.pending ?? []).values()].some((item) => item.sessionId === session.id && item.kind === 'question'),
+        );
+        if (!hasTrackedQuestion) return;
+        this.memberCache.delete(session.id);
+        this.scheduleCardRefresh(session.id);
+        return;
+      }
+      if (event.type === 'tool/ptc-dispatch') {
+        if (event.data?.name !== 'ask_user_question') return;
+        this.memberCache.delete(session.id);
+        this.scheduleCardRefresh(session.id);
+        return;
+      }
+      if (event.type === 'turn/end') this.trackedQuestionCallIds?.delete(session.id);
       if (!['turn/start', 'turn/end', 'user/message', 'model/selection'].includes(event.type)) return;
       const live = ctx.sessions.get(session.id);
       if (live) {
         const prior = this.memberCache.get(session.id);
-        try {
-          this.memberCache.set(session.id, {
-            ...(prior?.title ? { title: prior.title } : {}),
-            ...(event.type !== 'model/selection' && prior?.modelSelection !== undefined ? { modelSelection: prior.modelSelection } : {}),
-            progress: this.projection.stateOf(live),
-            header: live.header,
-            updatedAt: this.sessionUpdatedAt?.get(session.id) ?? null,
-          });
-        } catch { this.memberCache.delete(session.id); }
+        const isQuestionReply = event.type === 'user/message' && event.data?.source?.kind === 'user-question-reply';
+        if (isQuestionReply) {
+          this.memberCache.delete(session.id);
+        } else {
+          try {
+            this.memberCache.set(session.id, {
+              ...(prior?.title ? { title: prior.title } : {}),
+              ...(event.type !== 'model/selection' && prior?.modelSelection !== undefined ? { modelSelection: prior.modelSelection } : {}),
+              ...(prior?.workingDirectory !== undefined ? { workingDirectory: prior.workingDirectory } : {}),
+              ...(prior?.workingDirectoryHost !== undefined ? { workingDirectoryHost: prior.workingDirectoryHost } : {}),
+              ...(prior?.userQuestions !== undefined ? { userQuestions: prior.userQuestions } : {}),
+              progress: this.projection.stateOf(live),
+              header: live.header,
+              updatedAt: this.sessionUpdatedAt?.get(session.id) ?? null,
+            });
+          } catch { this.memberCache.delete(session.id); }
+        }
       }
       this.scheduleCardRefresh(session.id);
     }, { global: true });
@@ -253,7 +330,10 @@ export default class T3InboxService extends TypertRemoteService {
       else this.requestRefresh();
     };
     ctx.on('session/created', () => this.requestRefresh(), { global: true });
-    ctx.on('session/disposed', () => this.requestRefresh(), { global: true });
+    ctx.on('session/disposed', (session) => {
+      if (session?.id) this.trackedQuestionCallIds?.delete(session.id);
+      this.requestRefresh();
+    }, { global: true });
     ctx.on('agent/status', (payload) => scheduleOrRefresh(payload?.agent?.id ?? payload?.sessionId ?? null), { global: true });
     ctx.on('agent/created', (payload) => {
       const id = payload?.agent?.id ?? null;
@@ -479,12 +559,19 @@ export default class T3InboxService extends TypertRemoteService {
         if (prior && prior.modelSelection !== undefined) {
           cached.modelSelection = prior.modelSelection;
           cached.title = prior.title ?? cached.title;
+          if (prior.workingDirectory !== undefined) cached.workingDirectory = prior.workingDirectory;
+          if (prior.workingDirectoryHost !== undefined) cached.workingDirectoryHost = prior.workingDirectoryHost;
+          if (prior.userQuestions !== undefined) cached.userQuestions = prior.userQuestions;
         } else {
           try {
             const observation = await this.ctx.sessionQuery.observeSession(sessionId, { signal, projectionMode: 'all' });
             try {
-              cached.modelSelection = observation.projections?.values?.modelSelection ?? null;
-              cached.title = projectionTitle(observation.projections?.values?.title) ?? cached.title;
+              const values = observation.projections?.values ?? {};
+              cached.modelSelection = values.modelSelection ?? null;
+              cached.title = projectionTitle(values.title) ?? cached.title;
+              if (Object.hasOwn(values, 'workingDirectory')) cached.workingDirectory = projectedString(values.workingDirectory);
+              if (Object.hasOwn(values, 'workingDirectoryHost')) cached.workingDirectoryHost = projectedDirectoryHost(values.workingDirectoryHost);
+              cached.userQuestions = values.userQuestions ?? null;
               if (observation.header) cached.header = observation.header;
             } finally { observation[Symbol.dispose](); }
           } catch (_) { /* keep progress-only live cache */ }
@@ -492,13 +579,17 @@ export default class T3InboxService extends TypertRemoteService {
       } else {
         const observation = await this.ctx.sessionQuery.observeSession(sessionId, { signal, projectionMode: 'all' });
         try {
-          const value = observation.projections?.values?.[PROJECTION_KEY];
+          const values = observation.projections?.values ?? {};
+          const value = values[PROJECTION_KEY];
           if (!value) throw new Error('Inbox progress projection is unavailable');
           cached = {
             progress: value,
             header: observation.header,
-            title: projectionTitle(observation.projections?.values?.title),
-            modelSelection: observation.projections?.values?.modelSelection ?? null,
+            title: projectionTitle(values.title),
+            modelSelection: values.modelSelection ?? null,
+            ...(Object.hasOwn(values, 'workingDirectory') ? { workingDirectory: projectedString(values.workingDirectory) } : {}),
+            ...(Object.hasOwn(values, 'workingDirectoryHost') ? { workingDirectoryHost: projectedDirectoryHost(values.workingDirectoryHost) } : {}),
+            userQuestions: values.userQuestions ?? null,
             updatedAt,
           };
         } finally { observation[Symbol.dispose](); }
@@ -513,6 +604,9 @@ export default class T3InboxService extends TypertRemoteService {
       cold,
       header: cached.header ?? null,
       modelSelection: cached.modelSelection ?? null,
+      ...(cached.workingDirectory !== undefined ? { workingDirectory: cached.workingDirectory } : {}),
+      ...(cached.workingDirectoryHost !== undefined ? { workingDirectoryHost: cached.workingDirectoryHost } : {}),
+      userQuestions: cached.userQuestions ?? null,
       runtime: {
         running: state.running,
         queue: coldIdle ? [] : state.queue,
@@ -533,68 +627,155 @@ export default class T3InboxService extends TypertRemoteService {
       if (!prev || (!prev.identity && item.identity)) byKind.set(item.kind, item);
     }
     const result = [...byKind.values()];
+    for (const row of member?.userQuestions?.active ?? []) {
+      if (row?.state !== 'continued' || !row.callId) continue;
+      const items = Array.isArray(row.questions) ? row.questions : [];
+      const kind = items.some(isApprovalQuestionIntent) ? 'approval' : 'question';
+      const continuityKey = `${member.sessionId}:${this.ownerEpochs?.get?.(member.sessionId) ?? 'initial'}:${row.callId}`;
+      if (result.some((existing) => existing.kind === kind && existing.identity?.continuityKey === continuityKey)) continue;
+      const identity = kind === 'question' ? {
+        sessionId: member.sessionId,
+        generation: this.generation,
+        continuityKey,
+        contentVersion: hash(items.length ? items : row.callId),
+      } : null;
+      const entry = { sessionId: member.sessionId, kind, identity };
+      const seedIdx = identity ? result.findIndex((existing) => existing.kind === kind && !existing.identity) : -1;
+      if (seedIdx >= 0) result[seedIdx] = entry;
+      else result.push(entry);
+      byKind.set(kind, entry);
+    }
     for (const kind of runtimePending ?? []) if (!byKind.has(kind)) result.push({ sessionId: member.sessionId, kind, identity: null });
     return result;
   }
 
-  async buildCard(summary, runMember, timings = null, workspaceBySessionId = null) {
+  async buildCard(summary, runMember, timings = null, workspaceBySessionId = null, options = null) {
     const rootId = summary.sessionId;
+    const rootLive = this.ctx.sessions?.get?.(rootId);
+    const deferMigration = summary.formatStatus === 'migration-required' && !rootLive && !options?.allowMigration;
+    const summaryValues = summary.projections?.values ?? {};
+    const table = this.domain.table('records');
     let descendants = [];
     let treeError = null;
-    const treeStart = performance.now();
-    try {
-      const cachedTree = this.cachedDescendants(rootId, summary);
-      if (cachedTree) {
-        descendants = cachedTree;
-        if (timings) timings.treeHits = (timings.treeHits ?? 0) + 1;
-      } else {
-        if (timings) timings.treeCalls += 1;
-        descendants = await this.ctx.subagents.listDescendants(rootId);
-        this.rememberDescendants(rootId, summary, descendants);
+    let rows = [];
+    let currentMembers = [];
+    let metadata = table.get(rootId);
+    let enrolled = Boolean(metadata);
+    if (deferMigration) {
+      const savedRoot = metadata?.knownMembers?.[rootId] ?? null;
+      let storedHeader = null;
+      let cachedValues = null;
+      if (
+        typeof this.ctx.sessionProjections?.getProjectionsFromCache === 'function'
+        && typeof this.ctx.get === 'function'
+      ) {
+        try {
+          const persistence = this.ctx.get('sessionPersistence');
+          const stored = persistence?.stat ? await persistence.stat(rootId) : null;
+          storedHeader = stored?.header ?? null;
+          if (storedHeader) {
+            cachedValues = this.ctx.sessionProjections.getProjectionsFromCache(
+              storedHeader,
+              [PROJECTION_KEY, 'title', 'modelSelection', 'workingDirectory', 'workingDirectoryHost', 'userQuestions'],
+              { acceptLowerFormatVersion: true },
+            )?.values ?? null;
+          }
+        } catch { cachedValues = null; }
+      }
+      const mergedValues = cachedValues ? { ...cachedValues, ...summaryValues } : summaryValues;
+      const deferredTitle = projectionTitle(mergedValues.title) ?? savedRoot?.title ?? null;
+      const deferredProgress = cachedValues?.[PROJECTION_KEY] ?? savedRoot?.progress ?? initialProgress(0, rootId);
+      currentMembers = [{
+        sessionId: rootId,
+        label: deferredTitle ?? summary.cwd ?? rootId,
+        progress: deferredProgress,
+        cold: true,
+        header: storedHeader,
+        modelSelection: mergedValues.modelSelection ?? null,
+        ...(Object.hasOwn(mergedValues, 'workingDirectory') ? { workingDirectory: projectedString(mergedValues.workingDirectory) } : {}),
+        ...(Object.hasOwn(mergedValues, 'workingDirectoryHost') ? { workingDirectoryHost: projectedDirectoryHost(mergedValues.workingDirectoryHost) } : {}),
+        userQuestions: mergedValues.userQuestions ?? null,
+        runtime: {
+          running: Boolean(summary.running),
+          queue: null,
+          startedAt: finiteEpochMs(summary.updatedAt),
+          completeness: 'unavailable',
+        },
+        title: deferredTitle,
+        pendingInput: [],
+      }];
+      rows = [{ sessionId: rootId, label: deferredTitle ?? summary.cwd ?? rootId }];
+      if (!metadata) {
+        const enrollCutoff = this.initialEnrolledAt ?? null;
+        const resultAt = finiteEpochMs(deferredProgress?.latestResult?.time) ?? finiteEpochMs(summary.updatedAt);
+        const isHistorical = enrollCutoff === null || resultAt === null || resultAt <= enrollCutoff;
+        const settledThrough = isHistorical && deferredProgress?.latestResult
+          ? { [rootId]: deferredProgress.latestResult }
+          : {};
+        metadata = {
+          revision: 0,
+          settledThrough,
+          settledAt: isHistorical ? resultAt : null,
+          settledOverride: isHistorical ? 'settled' : null,
+          unsettledAt: null,
+          knownMembers: {}, snooze: null, unreadAt: null, operations: [],
+        };
+      }
+    } else {
+      const treeStart = performance.now();
+      try {
+        const cachedTree = this.cachedDescendants(rootId, summary);
+        if (cachedTree) {
+          descendants = cachedTree;
+          if (timings) timings.treeHits = (timings.treeHits ?? 0) + 1;
+        } else {
+          if (timings) timings.treeCalls += 1;
+          descendants = await this.ctx.subagents.listDescendants(rootId);
+          this.rememberDescendants(rootId, summary, descendants);
+        }
+      }
+      catch (error) { treeError = error instanceof Error ? error.message : String(error); this.treeCache?.delete(rootId); }
+      finally { if (timings) timings.treeMs += performance.now() - treeStart; }
+      const diagnostic = descendants.find((item) => item.kind === 'diagnostic');
+      if (diagnostic) treeError = `Subagent tree ${diagnostic.reason}`;
+      const external = descendants.find((item) => item.mode === 'external');
+      if (external) treeError = 'External subagent progress is unavailable';
+      if (descendants.length > MAX_TREE) treeError = `Subagent tree exceeds ${MAX_TREE} members`;
+      rows = [
+        { sessionId: rootId, label: projectionTitle(summaryValues.title) ?? summary.cwd ?? rootId },
+        ...descendants.filter((item) => item.kind === 'child').map((item) => ({ sessionId: item.id, label: item.label ?? item.id })),
+      ];
+      if (timings) timings.memberCalls += rows.length;
+      const memberStart = performance.now();
+      currentMembers = await Promise.all(rows.map((row) => runMember(async () => {
+        try { return await this.readMember(row.sessionId, row.label, new AbortController().signal); }
+        catch (error) { if (timings) timings.memberErrors += 1; return { sessionId: row.sessionId, label: row.label, error: error instanceof Error ? error.message : String(error) }; }
+      })));
+      if (timings) timings.memberMs += performance.now() - memberStart;
+      if (!metadata) {
+        const allResults = resultMap(currentMembers);
+        const enrollCutoff = this.initialEnrolledAt ?? null;
+        // Only treat results from before initial Inbox enrollment as pre-settled baseline;
+        // newly created sessions that finish their first turn before first scan stay unread/Active.
+        const baseline = enrollCutoff === null
+          ? allResults
+          : Object.fromEntries(Object.entries(allResults).filter(([, pt]) => {
+              const at = finiteEpochMs(pt?.time);
+              return at === null || at <= enrollCutoff;
+            }));
+        const now = Date.now();
+        metadata = {
+          revision: 0, settledThrough: baseline, settledAt: null, settledOverride: null, unsettledAt: null,
+          enrollment: { at: now, baseline, version: 1 },
+          knownMembers: Object.fromEntries(currentMembers.filter((member) => member.progress && member.runtime).map((member) => [member.sessionId, cachedMember(member, [], this.generation)])),
+          snooze: null, operations: [],
+        };
+        await this.withInternalDomainWrite(() => table.put(rootId, metadata));
+        enrolled = true;
       }
     }
-    catch (error) { treeError = error instanceof Error ? error.message : String(error); this.treeCache?.delete(rootId); }
-    finally { if (timings) timings.treeMs += performance.now() - treeStart; }
-    const diagnostic = descendants.find((item) => item.kind === 'diagnostic');
-    if (diagnostic) treeError = `Subagent tree ${diagnostic.reason}`;
-    const external = descendants.find((item) => item.mode === 'external');
-    if (external) treeError = 'External subagent progress is unavailable';
-    if (descendants.length > MAX_TREE) treeError = `Subagent tree exceeds ${MAX_TREE} members`;
-    const rows = [
-      { sessionId: rootId, label: projectionTitle(summary.projections?.values?.title) ?? summary.cwd ?? rootId },
-      ...descendants.filter((item) => item.kind === 'child').map((item) => ({ sessionId: item.id, label: item.label ?? item.id })),
-    ];
-    if (timings) timings.memberCalls += rows.length;
-    const memberStart = performance.now();
-    const currentMembers = await Promise.all(rows.map((row) => runMember(async () => {
-      try { return await this.readMember(row.sessionId, row.label, new AbortController().signal); }
-      catch (error) { if (timings) timings.memberErrors += 1; return { sessionId: row.sessionId, label: row.label, error: error instanceof Error ? error.message : String(error) }; }
-    })));
-    if (timings) timings.memberMs += performance.now() - memberStart;
-    const table = this.domain.table('records');
-    let metadata = table.get(rootId);
-    if (!metadata) {
-      const allResults = resultMap(currentMembers);
-      const enrollCutoff = this.initialEnrolledAt ?? null;
-      // Only treat results from before initial Inbox enrollment as pre-settled baseline;
-      // newly created sessions that finish their first turn before first scan stay unread/Active.
-      const baseline = enrollCutoff === null
-        ? allResults
-        : Object.fromEntries(Object.entries(allResults).filter(([, pt]) => {
-            const at = finiteEpochMs(pt?.time);
-            return at === null || at <= enrollCutoff;
-          }));
-      const now = Date.now();
-      metadata = {
-        revision: 0, settledThrough: baseline, settledAt: null, settledOverride: null, unsettledAt: null,
-        enrollment: { at: now, baseline, version: 1 },
-        knownMembers: Object.fromEntries(currentMembers.filter((member) => member.progress && member.runtime).map((member) => [member.sessionId, cachedMember(member, [], this.generation)])),
-        snooze: null, operations: [],
-      };
-      await this.withInternalDomainWrite(() => table.put(rootId, metadata));
-    }
     const present = new Set(rows.map((row) => row.sessionId));
-    const retired = Object.values(metadata.knownMembers ?? {}).filter((saved) => !present.has(saved.progress.sessionId) && (
+    const retired = deferMigration ? [] : Object.values(metadata.knownMembers ?? {}).filter((saved) => !present.has(saved.progress.sessionId) && (
       comparePoint(saved.progress.latestResult, metadata.settledThrough[saved.progress.sessionId]) || saved.pending.length > 0 || saved.runtime.running
     )).map((saved) => ({
       ...clone(saved), sessionId: saved.progress.sessionId, retired: true,
@@ -607,7 +788,7 @@ export default class T3InboxService extends TypertRemoteService {
     const pending = [...pendingByMember.values()].flat();
     const complete = !treeError && members.every((member) => member.progress && !member.error && member.runtime?.completeness === 'complete');
     const knownMembers = Object.fromEntries(members.filter((member) => member.progress && member.runtime).map((member) => [member.sessionId, cachedMember(member, pendingByMember.get(member.sessionId), this.generation)]));
-    if (stable(knownMembers) !== stable(metadata.knownMembers ?? {})) {
+    if (!deferMigration && stable(knownMembers) !== stable(metadata.knownMembers ?? {})) {
       metadata = await this.withInternalDomainWrite(() => table.update(rootId, (current) => ({ ...current, knownMembers })));
     }
     const runtime = {
@@ -617,12 +798,14 @@ export default class T3InboxService extends TypertRemoteService {
       startedAt: summary.updatedAt,
     };
     const rootHeader = members[0]?.header ?? null;
-    const createdAt = finiteEpochMs(rootHeader?.createdAt) ?? finiteEpochMs(summary.createdAt) ?? null;
+    const createdAt = finiteEpochMs(rootHeader?.createdAt)
+      ?? finiteEpochMs(summary.createdAt)
+      ?? (deferMigration ? finiteEpochMs(summary.updatedAt) : null);
     const progress = members[0]?.progress ?? null;
     const snoozeEffect = snoozeStatus(metadata.snooze, { members, pending }, Date.now());
     const acknowledged = metadata.snooze?.wokeAcknowledged?.instanceId === metadata.snooze?.instanceId;
     const classification = classifyCard({
-      enrolled: true, progress, members, settledThroughMap: metadata.settledThrough,
+      enrolled, progress, members, settledThroughMap: metadata.settledThrough,
       settledThrough: metadata.settledThrough[rootId] ?? null,
       settledAt: metadata.settledAt ?? null,
       settledOverride: metadata.settledOverride ?? null,
@@ -640,7 +823,7 @@ export default class T3InboxService extends TypertRemoteService {
       : rootHeader;
     const route = progress?.route ?? null;
     const lastUsed = members[0]?.modelSelection?.lastUsed
-      ?? summary.projections?.values?.modelSelection?.lastUsed
+      ?? summaryValues.modelSelection?.lastUsed
       ?? null;
     const pickStr = (...values) => {
       for (const value of values) {
@@ -650,16 +833,23 @@ export default class T3InboxService extends TypertRemoteService {
     };
     const modelId = pickStr(route?.model, lastUsed?.model, headerConfig?.model, summary.model);
     const providerId = pickStr(route?.provider, lastUsed?.provider, headerConfig?.provider, summary.provider);
-    const cwd = summary.cwd ?? null;
-    const gitInfo = readGitInfo(cwd);
+    const workingDirectoryHost = members[0]?.workingDirectoryHost !== undefined
+      ? members[0].workingDirectoryHost
+      : projectedDirectoryHost(summaryValues.workingDirectoryHost);
+    const cwd = (members[0]?.workingDirectory !== undefined ? members[0].workingDirectory : undefined)
+      ?? projectedString(summaryValues.workingDirectory)
+      ?? projectedString(summary.cwd)
+      ?? projectedString(rootHeader?.cwd)
+      ?? null;
+    /* T3 SidebarThreadRow metaLine: branch/worktree from local .git/HEAD only (skip remote hosts). */
+    const gitInfo = workingDirectoryHost ? { branch: null, isWorktree: false } : readGitInfo(cwd);
     const card = {
       sessionId: rootId,
       createdAt,
       cold: Boolean(!treeError && currentMembers[0]?.cold === true && members.slice(1).every((member) =>
         member.progress && !member.error && member.runtime?.completeness === 'complete' && Array.isArray(member.runtime.queue))),
-      title: projectionTitle(summary.projections?.values?.title) ?? members[0]?.title ?? summary.cwd ?? rootId,
+      title: projectionTitle(summaryValues.title) ?? members[0]?.title ?? cwd ?? rootId,
       cwd,
-      /* T3 SidebarThreadRow metaLine: branch/worktree from .git/HEAD (no git spawn). */
       branch: gitInfo.branch,
       worktree: gitInfo.isWorktree,
       workspaceId: workspace?.id ?? null, workspaceTitle: workspace?.title ?? null,
@@ -682,7 +872,7 @@ export default class T3InboxService extends TypertRemoteService {
     const listStart = performance.now();
     const listing = await this.ctx.sessionController.list({}, new AbortController().signal);
     timings.listMs = performance.now() - listStart;
-    const roots = listing.items.filter((item) => item.origin !== 'subagent' && !item.blank);
+    const roots = listing.items.filter((item) => item.origin !== 'subagent' && item.origin !== 'side' && !item.blank);
     this.rootSummaries = new Map(roots.map((item) => [item.sessionId, item]));
     this.sessionUpdatedAt = new Map(listing.items.map((item) => [item.sessionId, item.updatedAt]));
     for (const id of [...(this.treeCache?.keys() ?? [])]) if (!this.rootSummaries.has(id)) this.treeCache.delete(id);
@@ -712,7 +902,7 @@ export default class T3InboxService extends TypertRemoteService {
     return result;
   }
 
-  async refreshSessionCard(sessionId, signal) {
+  async refreshSessionCard(sessionId, signal, options = null) {
     if (this.refresh !== T3InboxService.prototype.refresh) return this.refresh();
     if (this.currentSnapshot?.phase !== 'ready' || !this.rootSummaries?.has(sessionId)) return this.refresh();
     this.refreshGatewayPendingSeeds();
@@ -728,8 +918,12 @@ export default class T3InboxService extends TypertRemoteService {
       this.coldStateCache?.delete(childId);
       this.memberCache?.delete(childId);
     }
-    const updatedCard = await this.buildCard(this.rootSummaries.get(sessionId), createLimiter(2), null, null);
+    const summary = this.rootSummaries.get(sessionId);
+    const updatedCard = await this.buildCard(summary, createLimiter(2), null, null, options);
     if (signal?.aborted) return;
+    if (summary?.formatStatus === 'migration-required' && updatedCard.completeness === 'complete' && !updatedCard.treeError) {
+      this.rootSummaries.set(sessionId, { ...summary, formatStatus: 'current' });
+    }
     const latestCards = this.currentSnapshot?.cards ?? [];
     const idx = latestCards.findIndex((item) => item.sessionId === sessionId);
     if (idx < 0) return this.refresh();
@@ -947,7 +1141,7 @@ export default class T3InboxService extends TypertRemoteService {
       const result = await this.ctx.sessionController.resolveAgent(request.sessionId);
       if (signal?.aborted) throw new RemoteError('gateway/cancelled', 'Status loading was cancelled', {});
       if (!result || result.error || !result.agent) return { status:'unavailable', message:'Session status could not be loaded.' };
-      await this.refreshSessionCard(request.sessionId, signal);
+      await this.refreshSessionCard(request.sessionId, signal, { allowMigration: true });
       if (signal?.aborted) throw new RemoteError('gateway/cancelled', 'Status loading was cancelled', {});
       const refreshed = this.currentSnapshot.cards.find((item) => item.sessionId === request.sessionId);
       return this.currentSnapshot.phase === 'ready' && refreshed?.context && refreshed.completeness === 'complete'

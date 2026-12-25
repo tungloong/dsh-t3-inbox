@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { Service } from '@deepseek-ai/cordis';
 import T3InboxService from '../index.js';
@@ -995,6 +998,452 @@ test('agent/status and api-session/status coalesce with session/event into O(1) 
   const beforeRootObserve = observeRootCount;
   await service.readMember('root-2', 'root-2', new AbortController().signal);
   assert.ok(observeRootCount > beforeRootObserve, 'null updatedAt memberCache entry refreshes when listing updatedAt is non-null');
+});
+
+test('buildSnapshot filters /side and subagent sessions while retaining ordinary and rewind roots', async () => {
+  const { service, counts } = createIncrementalServiceHarness(['ordinary-1', 'rewind-1']);
+  const observed = [];
+  const origObserve = service.ctx.sessionQuery.observeSession;
+  service.ctx.sessionQuery.observeSession = async (id, opts) => {
+    observed.push(id);
+    return origObserve(id, opts);
+  };
+  service.ctx.sessionController.list = async () => ({
+    items: [
+      { sessionId: 'ordinary-1', blank: false, updatedAt: 4000, cwd: '/p', projections: { values: { title: 'Ordinary' } } },
+      { sessionId: 'side-1', origin: 'side', parentSessionId: 'ordinary-1', blank: false, updatedAt: 5000, cwd: '/p', projections: { values: { title: 'Side chat' } } },
+      { sessionId: 'sub-1', origin: 'subagent', parentSessionId: 'ordinary-1', blank: false, updatedAt: 5000, cwd: '/p', projections: { values: { title: 'Subagent' } } },
+      { sessionId: 'rewind-1', origin: 'rewind', parentSessionId: 'archived-old', blank: false, updatedAt: 3000, cwd: '/p', projections: { values: { title: 'Rewound' } } },
+      { sessionId: 'blank-1', blank: true, updatedAt: 6000, cwd: '/p' },
+    ],
+  });
+
+  await service[Service.init]();
+  await service.refreshing;
+
+  assert.deepEqual(
+    service.currentSnapshot.cards.map((card) => card.sessionId).sort(),
+    ['ordinary-1', 'rewind-1'],
+  );
+  assert.equal(observed.includes('side-1'), false, '/side session must never be observed');
+  assert.equal(observed.includes('sub-1'), false, 'subagent session must never be listed as root');
+  assert.equal(counts.tree, 2);
+});
+
+test('cold formatStatus=migration-required sessions avoid migration reads until prepare() activates them', async () => {
+  const { service, records } = createIncrementalServiceHarness(['v4-cur', 'v3-settled', 'v3-fresh']);
+  const settledProgress = progress('v3-settled', 10);
+  records.set('v3-settled', {
+    revision: 2,
+    settledThrough: { 'v3-settled': settledProgress.latestResult },
+    settledAt: 900,
+    settledOverride: 'settled',
+    unsettledAt: null,
+    enrollment: { at: 1, baseline: {}, version: 1 },
+    knownMembers: {
+      'v3-settled': {
+        progress: settledProgress,
+        label: 'Settled V3',
+        title: 'Settled V3',
+        runtime: { running: false, queue: [], startedAt: 1000, completeness: 'complete' },
+        pending: [],
+        lastSeenGeneration: 'prev-gen',
+      },
+    },
+    snooze: null,
+    operations: [],
+  });
+  records.delete('v3-fresh');
+
+  const calls = { tree: [], observe: [], state: [], resolve: [] };
+  const liveSessions = new Map();
+  service.ctx.sessions.get = (id) => liveSessions.get(id);
+  const origTree = service.ctx.subagents.listDescendants;
+  service.ctx.subagents.listDescendants = async (id) => { calls.tree.push(id); return origTree(id); };
+  const origObserve = service.ctx.sessionQuery.observeSession;
+  service.ctx.sessionQuery.observeSession = async (id, opts) => { calls.observe.push(id); return origObserve(id, opts); };
+  const origState = service.ctx.sessionController.state;
+  service.ctx.sessionController.state = async ({ sessionId }) => { calls.state.push(sessionId); return origState({ sessionId }); };
+  service.ctx.sessionController.resolveAgent = async (id) => {
+    calls.resolve.push(id);
+    liveSessions.set(id, { id, header: { id, createdAt: 500, cwd: `/${id}` } });
+    return { agent: { id } };
+  };
+  service.ctx.sessionController.list = async () => ({
+    items: [
+      { sessionId: 'v4-cur', formatStatus: 'current', blank: false, updatedAt: 2000, cwd: '/v4', projections: { values: { title: 'V4 Current' } } },
+      { sessionId: 'v3-settled', formatStatus: 'migration-required', blank: false, updatedAt: 1500, cwd: '/v3s', projections: { values: { title: 'Cached V3 Settled', modelSelection: { lastUsed: { provider: 'deepseek', model: 'deepseek-chat' }, next: null } } } },
+      { sessionId: 'v3-fresh', formatStatus: 'migration-required', blank: false, updatedAt: 1200, cwd: '/v3f', projections: { values: { title: 'Cached V3 Fresh' } } },
+    ],
+  });
+
+  await service[Service.init]();
+  await service.refreshing;
+
+  assert.deepEqual(calls.tree, ['v4-cur'], 'cold scan skips listDescendants for migration-required sessions');
+  assert.deepEqual(calls.observe, ['v4-cur'], 'cold scan skips observeSession for migration-required sessions');
+  assert.deepEqual(calls.state, ['v4-cur'], 'cold scan skips state() for migration-required sessions');
+
+  const settledCard = service.currentSnapshot.cards.find((c) => c.sessionId === 'v3-settled');
+  assert.equal(settledCard.section, 'settled');
+  assert.equal(settledCard.cold, true);
+  assert.equal(settledCard.treeError, null);
+  assert.equal(settledCard.context, null);
+  assert.equal(settledCard.canSettle, false);
+  assert.equal(settledCard.title, 'Cached V3 Settled');
+  assert.equal(settledCard.providerId, 'deepseek');
+  assert.equal(settledCard.modelId, 'deepseek-chat');
+
+  const freshCard = service.currentSnapshot.cards.find((c) => c.sessionId === 'v3-fresh');
+  assert.equal(freshCard.cold, true);
+  assert.equal(freshCard.treeError, null);
+  assert.equal(freshCard.context, null);
+  assert.equal(freshCard.title, 'Cached V3 Fresh');
+  assert.equal(freshCard.sortAt, 1200);
+  assert.equal(records.has('v3-fresh'), false, 'unenrolled migration-required session is not prematurely enrolled with empty baseline');
+
+  // Calling prepare() explicitly activates/migrates the session and upgrades the card to complete with context.
+  const prepared = await service.prepare({ sessionId: 'v3-fresh' }, new AbortController().signal);
+  assert.deepEqual(prepared, { status: 'ready' });
+  assert.deepEqual(calls.resolve, ['v3-fresh']);
+  const upgraded = service.currentSnapshot.cards.find((c) => c.sessionId === 'v3-fresh');
+  assert.equal(upgraded.completeness, 'complete');
+  assert.ok(typeof upgraded.context === 'string' && upgraded.context.length > 0);
+  assert.equal(records.has('v3-fresh'), true);
+  assert.equal(service.rootSummaries.get('v3-fresh')?.formatStatus, 'current');
+});
+
+test('workingDirectory / workingDirectoryHost projections and workspace-root/change drive cwd and local git reads', async () => {
+  const rootTmp = mkdtempSync(join(tmpdir(), 'dsh-t3-inbox-wd-'));
+  try {
+    const mainDir = join(rootTmp, 'main-repo');
+    const wtDir = join(rootTmp, 'wt-feat');
+    const wtGitDir = join(mainDir, '.git', 'worktrees', 'wt-feat');
+    mkdirSync(join(mainDir, '.git'), { recursive: true });
+    writeFileSync(join(mainDir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    mkdirSync(wtGitDir, { recursive: true });
+    writeFileSync(join(wtGitDir, 'HEAD'), 'ref: refs/heads/feat/wt-checkout\n');
+    mkdirSync(wtDir, { recursive: true });
+    writeFileSync(join(wtDir, '.git'), `gitdir: ${wtGitDir}\n`);
+
+    const listeners = new Map();
+    const { service } = createIncrementalServiceHarness(['wd-1']);
+    const origOn = service.ctx.on;
+    service.ctx.on = (name, fn, opts) => { listeners.set(name, fn); return origOn(name, fn, opts); };
+    const liveSession = { id: 'wd-1', header: { id: 'wd-1', createdAt: 100, cwd: mainDir } };
+    service.ctx.sessions.get = (id) => (id === 'wd-1' ? liveSession : undefined);
+
+    let currentWd = wtDir;
+    let currentHost = null;
+    service.ctx.sessionController.list = async () => ({
+      items: [{
+        sessionId: 'wd-1',
+        blank: false,
+        updatedAt: 1000,
+        cwd: mainDir,
+        projections: {
+          values: {
+            title: 'WD session',
+            workingDirectory: currentWd,
+            workingDirectoryHost: currentHost,
+          },
+        },
+      }],
+    });
+    service.ctx.sessionQuery.observeSession = async (id) => ({
+      header: liveSession.header,
+      projections: {
+        values: {
+          title: 'WD session',
+          t3InboxProgress: progress(id),
+          workingDirectory: currentWd,
+          workingDirectoryHost: currentHost,
+        },
+      },
+      [Symbol.dispose]() {},
+    });
+    service.ctx.workspaceRegistry.list = () => [{ id: 'ws-main', title: 'MainRepo', sessionIds: ['wd-1'] }];
+
+    await service[Service.init]();
+    await service.refreshing;
+
+    // Initial checkout is the worktree, while workspaceId stays on header's workspace.
+    let card = service.currentSnapshot.cards[0];
+    assert.equal(card.cwd, wtDir);
+    assert.equal(card.branch, 'feat/wt-checkout');
+    assert.equal(card.worktree, true);
+    assert.equal(card.workspaceId, 'ws-main');
+
+    // Switch to remote execution host: workspace-root/change invalidates memberCache and skips local .git/HEAD probe.
+    currentHost = { id: 'ssh-box', cwd: '/remote/project' };
+    listeners.get('session/event')(liveSession, { type: 'workspace-root/change', seq: 21, time: 2100, data: { cwd: wtDir, host: currentHost } });
+    assert.equal(service.memberCache.has('wd-1'), false);
+    await service.cardRefreshFlush;
+    card = service.currentSnapshot.cards[0];
+    assert.equal(card.branch, null);
+    assert.equal(card.worktree, false);
+
+    // Switch back to local main repo: workingDirectoryHost=null overrides stale summary host and restores local branch.
+    currentHost = null;
+    currentWd = mainDir;
+    listeners.get('session/event')(liveSession, { type: 'workspace-root/change', seq: 22, time: 2200, data: { cwd: mainDir } });
+    await service.cardRefreshFlush;
+    card = service.currentSnapshot.cards[0];
+    assert.equal(card.cwd, mainDir);
+    assert.equal(card.branch, 'main');
+    assert.equal(card.worktree, false);
+  } finally {
+    rmSync(rootTmp, { recursive: true, force: true });
+  }
+});
+
+test('userQuestions.ask wrap restores on dispose, waterfall uses timeout.id, and continued projection preserves snooze continuity', async () => {
+  const listeners = new Map();
+  const disposers = [];
+  class FakeUserQuestions {
+    constructor() { this.calls = 0; }
+    async ask(req) { this.calls += 1; return { answers: [], seen: req.agent?.id }; }
+  }
+  const userQuestions = new FakeUserQuestions();
+  const protoAsk = FakeUserQuestions.prototype.ask;
+
+  const { service } = createIncrementalServiceHarness(['q-1']);
+  service.ctx.effect = (fn) => {
+    const dispose = fn();
+    if (typeof dispose === 'function') disposers.push(dispose);
+    return dispose;
+  };
+  const origOn = service.ctx.on;
+  service.ctx.on = (name, fn, opts) => { listeners.set(name, fn); return origOn(name, fn, opts); };
+  service.ctx.get = (key) => (key === 'userQuestions' ? userQuestions : undefined);
+  const liveSession = { id: 'q-1', header: { id: 'q-1', createdAt: 100, cwd: '/q-1' } };
+  service.ctx.sessions.get = (id) => (id === 'q-1' ? liveSession : undefined);
+
+  const questions = [{ id: 'pick', question: 'Which environment?' }];
+  let projectedQuestions = { active: [], settled: [] };
+  service.ctx.sessionQuery.observeSession = async (id) => ({
+    header: liveSession.header,
+    projections: {
+      values: {
+        title: 'Question session',
+        t3InboxProgress: progress(id),
+        userQuestions: projectedQuestions,
+      },
+    },
+    [Symbol.dispose]() {},
+  });
+
+  await service[Service.init]();
+  await service.refreshing;
+
+  // 1. userQuestions.ask is wrapped while active, tracks pending during ask(), and restores cleanly on dispose.
+  assert.notEqual(userQuestions.ask, protoAsk);
+  const askResult = await userQuestions.ask({ agent: { id: 'q-1' }, questions, timeout: { id: 'tout-ask' } });
+  assert.equal(askResult.seen, 'q-1');
+  assert.equal(userQuestions.calls, 1);
+  assert.equal(service.pending.size, 0, 'wrapped ask() releases pending in finally');
+
+  // 2. Blocking timeoutMs waterfall (timeout.id without wait.callId) gets stable continuity identity.
+  let releaseWaterfall;
+  const wfPromise = listeners.get('user-questions/request')(
+    { agent: { id: 'q-1' }, questions, timeout: { id: 'tout-42' } },
+    () => new Promise((resolve) => { releaseWaterfall = resolve; }),
+  );
+  await Promise.resolve();
+  const wfPending = [...service.pending.values()].find((item) => item.sessionId === 'q-1');
+  assert.equal(wfPending?.kind, 'question');
+  assert.equal(wfPending?.identity?.continuityKey, 'q-1:initial:tout-42');
+  releaseWaterfall({ answers: [] });
+  await wfPromise;
+
+  // 3. Timed ask_user_question: snooze during open foreground wait, then transition to state:'continued' in projection.
+  let releaseTimed;
+  const timedAskPromise = listeners.get('user-questions/request')(
+    { agent: { id: 'q-1' }, questions, wait: { callId: 'call-99', timed: true } },
+    () => new Promise((resolve) => { releaseTimed = resolve; }),
+  );
+  await Promise.resolve();
+  await service.refreshSessionCard('q-1');
+  const openCard = service.currentSnapshot.cards[0];
+  assert.equal(openCard.needsYou, true);
+  assert.equal(openCard.pending[0].identity.continuityKey, 'q-1:initial:call-99');
+
+  const snoozed = await service.act({
+    sessionId: 'q-1',
+    operationId: crypto.randomUUID(),
+    revision: openCard.revision,
+    context: openCard.context,
+    kind: 'snooze',
+    until: new Date(Date.now() + 60_000).toISOString(),
+  });
+  assert.equal(snoozed.status, 'committed');
+  assert.equal(service.currentSnapshot.cards[0].section, 'snoozed');
+
+  // Foreground wait ends (releasing waterfall pending) and tool/result flips projection to state:'continued'.
+  releaseTimed({ pending: true, callId: 'call-99' });
+  await timedAskPromise;
+  projectedQuestions = { active: [{ callId: 'call-99', questions, state: 'continued' }], settled: [] };
+  listeners.get('session/event')(liveSession, { type: 'tool/call', seq: 15, time: 1500, data: { name: 'ask_user_question' } });
+  await service.cardRefreshFlush;
+
+  // Continued question stays tracked in Host pending with identical continuityKey, so active Snooze stays deferred.
+  const continuedCard = service.currentSnapshot.cards[0];
+  assert.equal(continuedCard.pending.length, 1);
+  assert.equal(continuedCard.pending[0].kind, 'question');
+  assert.equal(continuedCard.pending[0].identity.continuityKey, 'q-1:initial:call-99');
+  assert.equal(continuedCard.section, 'snoozed');
+  assert.equal(continuedCard.needsYou, false, 'deferred continued question must not break active snooze');
+
+  // Wake session -> continued question surfaces immediately as needsYou / Input.
+  const woken = await service.act({
+    sessionId: 'q-1',
+    operationId: crypto.randomUUID(),
+    revision: continuedCard.revision,
+    context: continuedCard.context,
+    kind: 'wake',
+  });
+  assert.equal(woken.status, 'committed');
+  assert.equal(service.currentSnapshot.cards[0].needsYou, true);
+  assert.equal(service.currentSnapshot.cards[0].section, 'active');
+
+  // Continued approval-intent question classifies as approval and disables Snooze.
+  projectedQuestions = {
+    active: [{ callId: 'call-app', questions: [{ id: 'p1', question: 'Approve?', intent: { kind: 'approval', approve: 'Allow', reject: 'Deny' } }], state: 'continued' }],
+    settled: [],
+  };
+  listeners.get('session/event')(liveSession, { type: 'tool/result', seq: 16, time: 1600, data: {} });
+  await service.cardRefreshFlush;
+  const approvalCard = service.currentSnapshot.cards[0];
+  assert.equal(approvalCard.pending[0].kind, 'approval');
+  assert.equal(approvalCard.canSnooze, false);
+
+  // Answering via user-question-reply clears memberCache and pending.
+  projectedQuestions = { active: [], settled: [{ callId: 'call-app', answers: [] }] };
+  listeners.get('session/event')(liveSession, { type: 'user/message', seq: 17, time: 1700, data: { id: 'm-ans', source: { kind: 'user-question-reply', callId: 'call-app', outcome: 'answered' } } });
+  await service.cardRefreshFlush;
+  assert.equal(service.currentSnapshot.cards[0].pending.length, 0);
+  assert.equal(service.currentSnapshot.cards[0].needsYou, false);
+
+  // Disposing restores userQuestions.ask cleanly without leaving an own property or stacked closure.
+  for (const dispose of disposers.reverse()) dispose();
+  assert.equal(userQuestions.ask, protoAsk);
+  assert.equal(Object.hasOwn(userQuestions, 'ask'), false);
+});
+
+test('unenrolled historical migration-required roots classify as settled and read cached projections via sessionPersistence.stat', async () => {
+  const { service, records } = createIncrementalServiceHarness(['v4-cur', 'v3-old', 'v3-newer']);
+  records.get('v4-cur').enrollment.at = 1000;
+  records.delete('v3-old');
+  records.delete('v3-newer');
+
+  const oldProgress = progress('v3-old', 8); // latestResult.time = 800 <= 1000
+  const calls = { tree: [], observe: [], state: [], stat: [], cache: [] };
+  const liveSessions = new Map();
+  service.ctx.sessions.get = (id) => liveSessions.get(id);
+  service.ctx.get = (key) => (key === 'sessionPersistence' ? {
+    stat: async (id) => {
+      calls.stat.push(id);
+      if (id === 'v3-old') return { header: { id: 'v3-old', createdAt: 400, version: 3 }, formatStatus: 'migration-required' };
+      return null;
+    },
+  } : undefined);
+  service.ctx.sessionProjections.getProjectionsFromCache = (header, keys, opts) => {
+    calls.cache.push({ id: header.id, acceptLower: opts?.acceptLowerFormatVersion });
+    if (header.id === 'v3-old') {
+      return { values: { t3InboxProgress: oldProgress, title: 'Cached Old V3' } };
+    }
+    return undefined;
+  };
+  const origTree = service.ctx.subagents.listDescendants;
+  service.ctx.subagents.listDescendants = async (id) => { calls.tree.push(id); return origTree(id); };
+  const origObserve = service.ctx.sessionQuery.observeSession;
+  service.ctx.sessionQuery.observeSession = async (id, opts) => { calls.observe.push(id); return origObserve(id, opts); };
+  const origState = service.ctx.sessionController.state;
+  service.ctx.sessionController.state = async ({ sessionId }) => { calls.state.push(sessionId); return origState({ sessionId }); };
+  service.ctx.sessionController.list = async () => ({
+    items: [
+      { sessionId: 'v4-cur', formatStatus: 'current', blank: false, updatedAt: 2000, cwd: '/v4', projections: { values: { title: 'V4' } } },
+      { sessionId: 'v3-old', formatStatus: 'migration-required', blank: false, updatedAt: 800, cwd: '/v3-old', projections: { values: {} } },
+      { sessionId: 'v3-newer', formatStatus: 'migration-required', blank: false, updatedAt: 1500, cwd: '/v3-newer', projections: { values: { title: 'Newer V3' } } },
+    ],
+  });
+
+  await service[Service.init]();
+  await service.refreshing;
+
+  assert.deepEqual(calls.tree, ['v4-cur']);
+  assert.deepEqual(calls.observe, ['v4-cur']);
+  assert.deepEqual(calls.state, ['v4-cur']);
+  assert.deepEqual(calls.stat.sort(), ['v3-newer', 'v3-old']);
+  assert.deepEqual(calls.cache, [{ id: 'v3-old', acceptLower: true }]);
+
+  const oldCard = service.currentSnapshot.cards.find((c) => c.sessionId === 'v3-old');
+  assert.equal(oldCard.section, 'settled', 'historical unenrolled migration-required root starts settled');
+  assert.equal(oldCard.canSettle, false);
+  assert.equal(oldCard.cold, true);
+  assert.equal(oldCard.treeError, null);
+  assert.equal(oldCard.title, 'Cached Old V3');
+  assert.equal(oldCard.createdAt, 400);
+  assert.equal(records.has('v3-old'), false);
+
+  const newerCard = service.currentSnapshot.cards.find((c) => c.sessionId === 'v3-newer');
+  assert.equal(newerCard.section, 'active', 'post-enrollment migration-required root stays active');
+  assert.equal(newerCard.cold, true);
+  assert.equal(records.has('v3-newer'), false);
+});
+
+test('tool/call tracks ask_user_question toolCallId so tool/result refreshes continued state without racing cardRefreshFlush', async () => {
+  const listeners = new Map();
+  const { service } = createIncrementalServiceHarness(['race-1']);
+  const origOn = service.ctx.on;
+  service.ctx.on = (name, fn, opts) => { listeners.set(name, fn); return origOn(name, fn, opts); };
+  const liveSession = { id: 'race-1', header: { id: 'race-1', createdAt: 100, cwd: '/race-1' } };
+  service.ctx.sessions.get = (id) => (id === 'race-1' ? liveSession : undefined);
+
+  const questions = [{ id: 'q', question: 'Continue?' }];
+  let projectedQuestions = { active: [], settled: [] };
+  service.ctx.sessionQuery.observeSession = async (id) => ({
+    header: liveSession.header,
+    projections: {
+      values: {
+        title: 'Race session',
+        t3InboxProgress: progress(id),
+        userQuestions: projectedQuestions,
+      },
+    },
+    [Symbol.dispose]() {},
+  });
+
+  await service[Service.init]();
+  await service.refreshing;
+
+  // 1. tool/call records callId='call-race-1' and invalidates memberCache; flush runs BEFORE tool/result with empty projection.
+  listeners.get('session/event')(liveSession, { type: 'tool/call', seq: 20, time: 2000, data: { turn: 2, step: 1, callId: 'call-race-1', name: 'ask_user_question', arguments: '{}' } });
+  await service.cardRefreshFlush;
+  assert.equal(service.trackedQuestionCallIds.get('race-1')?.has('call-race-1'), true);
+  assert.equal(service.currentSnapshot.cards[0].pending.length, 0);
+
+  // 2. Unrelated tool/result is ignored (memberCache stays populated).
+  assert.equal(service.memberCache.has('race-1'), true);
+  listeners.get('session/event')(liveSession, { type: 'tool/result', seq: 21, time: 2100, data: { turn: 2, step: 1, message: { toolCallId: 'other-tool', content: [] } } });
+  assert.equal(service.memberCache.has('race-1'), true);
+
+  // 3. Matching tool/result with message.toolCallId='call-race-1' (and empty this.pending / empty prior.userQuestions) triggers refresh -> sees state:'continued'.
+  projectedQuestions = { active: [{ callId: 'call-race-1', questions, state: 'continued' }], settled: [] };
+  listeners.get('session/event')(liveSession, { type: 'tool/result', seq: 22, time: 2200, data: { turn: 2, step: 1, message: { toolCallId: 'call-race-1', content: [] } } });
+  assert.equal(service.memberCache.has('race-1'), false);
+  assert.equal(service.trackedQuestionCallIds.has('race-1'), false, 'matched toolCallId is cleaned up');
+  await service.cardRefreshFlush;
+  assert.equal(service.currentSnapshot.cards[0].pending.length, 1);
+  assert.equal(service.currentSnapshot.cards[0].pending[0].identity.continuityKey, 'race-1:initial:call-race-1');
+  assert.equal(service.currentSnapshot.cards[0].needsYou, true);
+
+  // 4. turn/end clears any unclosed tracked callIds for the session.
+  listeners.get('session/event')(liveSession, { type: 'tool/call', seq: 23, time: 2300, data: { turn: 3, step: 1, callId: 'call-unclosed', name: 'ask_user_question', arguments: '{}' } });
+  assert.equal(service.trackedQuestionCallIds.get('race-1')?.has('call-unclosed'), true);
+  listeners.get('session/event')(liveSession, { type: 'turn/end', seq: 24, time: 2400, data: { turn: 3, reason: { kind: 'aborted' } } });
+  assert.equal(service.trackedQuestionCallIds.has('race-1'), false);
+  await service.cardRefreshFlush;
 });
 
 

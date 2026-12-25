@@ -10,6 +10,7 @@ import {
   foldSearchQuery,
   hasActiveQueuedWork,
   hasCompletedTurn,
+  humanMessageSource,
   inboxSortTimestamp,
   initialProgress,
   isApprovalQuestionIntent,
@@ -1175,6 +1176,31 @@ test('DSH 0.3.0 SessionPendingInteraction objects and sessionStatus Map overlay 
   assert.equal(waiting.running, true);
   assert.equal(waiting.waiting, true);
   assert.equal(waiting.section, 'working');
+});
+
+test('humanMessageSource recognizes DSH 0.3.0 retry and user-question-reply sources and wakes snooze', () => {
+  assert.equal(humanMessageSource({ source: { kind: 'user' } }), true);
+  assert.equal(humanMessageSource({ source: { kind: 'user-rpc' } }), true);
+  assert.equal(humanMessageSource({ source: { kind: 'retry', rpcId: 'r1' } }), true);
+  assert.equal(humanMessageSource({ source: { kind: 'retry', rpcId: 'r2', principal: { kind: 'owner' } } }), true);
+  assert.equal(humanMessageSource({ source: { kind: 'retry', rpcId: 'r3', principal: { kind: 'guest' } } }), false);
+  assert.equal(humanMessageSource({ source: { kind: 'user-question-reply', callId: 'c1', outcome: 'answered' } }), true);
+  assert.equal(humanMessageSource({ source: { kind: 'user-question-reply', callId: 'c2', principal: { kind: 'guest' } } }), false);
+  assert.equal(humanMessageSource({ source: { kind: 'system-prompt' } }), false);
+  assert.equal(humanMessageSource({ source: { kind: 'model-selection' } }), false);
+
+  const state = ended('a', 10);
+  const snooze = snoozeFor([], { inputBaseline: { a: state.latestHumanInput } });
+  const retried = foldProgress(state, event('user/message', 11, { id: 'm-retry', source: { kind: 'retry', rpcId: 'r1' } }, 11_000));
+  assert.equal(retried.latestHumanInput?.seq, 11);
+  assert.equal(retried.latestWork?.seq, 11);
+  assert.equal(snoozeStatus(snooze, { members: [{ progress: retried }], pending: [] }, 15_000).reason, 'human-input');
+
+  const replied = foldProgress(state, event('user/message', 12, { id: 'm-reply', source: { kind: 'user-question-reply', callId: 'call-1', outcome: 'answered' } }, 12_000));
+  assert.equal(replied.latestHumanInput?.seq, 12);
+  assert.equal(replied.latestWork?.seq, 12);
+  assert.equal(snoozeStatus(snooze, { members: [{ progress: replied }], pending: [] }, 15_000).reason, 'human-input');
+  assert.equal(workingSortTimestamp({ sessionId: 'a', createdAt: 100, progress: replied }), 12_000);
 });
 
 

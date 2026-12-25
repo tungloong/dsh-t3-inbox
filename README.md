@@ -5,7 +5,7 @@ An attention-first, T3 Code–inspired inbox sidebar for [**DeepSeek Harness**](
 English | [简体中文](README.zh.md)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.2.6-1b4ed8.svg)](package.json)
+[![Version](https://img.shields.io/badge/version-0.2.7-1b4ed8.svg)](package.json)
 [![npm downloads](https://img.shields.io/npm/dm/dsh-t3-inbox)](https://www.npmjs.com/package/dsh-t3-inbox)
 [![DeepSeek Harness](https://img.shields.io/badge/dsh-%3E%3D0.2.2--rc.1-0f1115.svg)](package.json)
 
@@ -131,7 +131,7 @@ Built for responsiveness and state safety under concurrent sessions: **O(1) incr
 - `typert.js`: Strict Typert Host contribution (`unary` + `stream`).
 - `client.js`: Browser Remote mount, stream lifecycle, sidebar React UI, native context menus, keyboard shortcuts, tooltips, and Settings integration.
 - `locale/*.json`: Localized manifest metadata across 8 languages.
-- `test/`: Unit, protocol, DOM/React (`jsdom`, strict `512MB` heap cap), and concurrency tests (`167` tests total).
+- `test/`: Unit, protocol, DOM/React (`jsdom`, strict `512MB` heap cap), and concurrency tests (`178` tests total).
 
 ## Related Projects
 
