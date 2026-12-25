@@ -137,6 +137,7 @@ Built for responsiveness and state safety under concurrent sessions: **O(1) incr
 
 - [T3 Code](https://github.com/pingdotgg/t3code) — inspiration for the sidebar visual design and attention-inbox workflow.
 - [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) — the host application and plugin ecosystem this plugin is built for.
+- [dsh-external-agents](https://github.com/ZY-WANG-0304/dsh-external-agents) — community plugin that brings Codex, Claude Code, Antigravity, and custom CLI agents into DeepSeek Harness as native sessions; pairs naturally with `dsh-t3-inbox`.
 
 ## License
 

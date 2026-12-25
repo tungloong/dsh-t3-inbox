@@ -137,6 +137,7 @@ npm audit --omit=dev
 
 - [T3 Code](https://github.com/pingdotgg/t3code)：侧边栏视觉与注意力收件箱体验设计灵感来源。
 - [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)：本插件面向的宿主应用与插件生态。
+- [dsh-external-agents](https://github.com/ZY-WANG-0304/dsh-external-agents)：社区插件，可将 Codex、Claude Code、Antigravity 及自定义命令行智能体以原生会话形式接入 DeepSeek Harness，适合与 `dsh-t3-inbox` 搭配使用。
 
 ## 开源协议
 
