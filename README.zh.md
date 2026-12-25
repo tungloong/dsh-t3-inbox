@@ -5,7 +5,7 @@
 [English](README.md) | 简体中文
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.2.5-1b4ed8.svg)](package.json)
+[![Version](https://img.shields.io/badge/version-0.2.6-1b4ed8.svg)](package.json)
 [![npm 月下载量](https://img.shields.io/npm/dm/dsh-t3-inbox)](https://www.npmjs.com/package/dsh-t3-inbox)
 [![DeepSeek Harness](https://img.shields.io/badge/dsh-%3E%3D0.2.2--rc.1-0f1115.svg)](package.json)
 
@@ -102,8 +102,8 @@ dsh plugin --profile <profile> add dsh-t3-inbox
 
 ## 兼容性与已知边界
 
-- **宿主版本要求**：`dsh >= 0.2.2-rc.1`（已基于 DeepSeek Harness `0.2.2-rc.5` 实机验证，并适配 `0.2.x` 预发布版本范围）。
-- **宽态样式适配说明**：为了无缝接管侧栏边框与顶部留白，宽态 CSS 对齐了当前版 `@deepseek-ai/dsh-client-ui-sidebar` 布局类（`kB3qhq_*`）。若未来宿主侧边栏有较大架构改版，插件需同步跟进；期间随时可在设置中切回原生 **工作区视图** 保证正常使用。
+- **宿主版本要求**：`dsh >= 0.2.2-rc.1 < 0.4.0-0`（已基于 DeepSeek Harness `0.2.2-rc.5` 与 `0.3.0-rc.5` 实机验证，覆盖 `0.2.x` 与 `0.3.x` 预发布及正式版本范围）。
+- **宽态样式适配说明**：为了无缝接管侧栏边框与顶部留白，宽态 CSS 使用哈希无关选择器适配 `@deepseek-ai/dsh-client-ui-sidebar` 布局类（`.kB3qhq_*`、`.wtg9ga_*`、`.hHd-Xa_*`）。若未来宿主侧边栏有较大架构改版，插件需同步跟进；期间随时可在设置中切回原生 **工作区视图** 保证正常使用。
 - **能力边界**：
   - `capabilities.awaitedWork` 为 `false`，运行态依据宿主原生运行与队列状态实时判定；
   - 千级根会话 / 200 子节点树并发读写上限已在合成压测中覆盖，暂未基于真实千级活跃会话样本做长期在线遥测。
@@ -131,7 +131,7 @@ npm audit --omit=dev
 - `typert.js`：严格 Typert Host 契约注册。
 - `client.js`：客户端 Remote 挂载、侧栏 React UI、原生右键菜单、全局快捷键、悬浮提示与设置页组件。
 - `locale/*.json`：8 语言包清单元数据。
-- `test/`：模型、协议、DOM/React（`jsdom`，严格限制 512MB 堆）与并发单元测试（共 160 条）。
+- `test/`：模型、协议、DOM/React（`jsdom`，严格限制 512MB 堆）与并发单元测试（共 167 条）。
 
 ## 相关项目
 

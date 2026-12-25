@@ -5,7 +5,7 @@ An attention-first, T3 Code–inspired inbox sidebar for [**DeepSeek Harness**](
 English | [简体中文](README.zh.md)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.2.5-1b4ed8.svg)](package.json)
+[![Version](https://img.shields.io/badge/version-0.2.6-1b4ed8.svg)](package.json)
 [![npm downloads](https://img.shields.io/npm/dm/dsh-t3-inbox)](https://www.npmjs.com/package/dsh-t3-inbox)
 [![DeepSeek Harness](https://img.shields.io/badge/dsh-%3E%3D0.2.2--rc.1-0f1115.svg)](package.json)
 
@@ -102,8 +102,8 @@ All preferences persist locally per profile across restarts.
 
 ## Compatibility & Known Limitations
 
-- **Host requirement**: `dsh >= 0.2.2-rc.1` (verified on DeepSeek Harness `0.2.2-rc.5` and configured for `0.2.x` prerelease ranges).
-- **Sidebar shell CSS coupling**: Seamless wide-mode shell styling targets the current `@deepseek-ai/dsh-client-ui-sidebar` layout classes (`kB3qhq_*`). Major upstream host sidebar redesigns may require plugin updates; switching to **Workspaces View** always restores the unmodified native UI.
+- **Host requirement**: `dsh >= 0.2.2-rc.1 < 0.4.0-0` (verified on DeepSeek Harness `0.2.2-rc.5` and `0.3.0-rc.5`, covering `0.2.x` and `0.3.x` prerelease and stable ranges).
+- **Sidebar shell CSS coupling**: Seamless wide-mode shell styling uses hash-agnostic selectors across `@deepseek-ai/dsh-client-ui-sidebar` layout classes (`.kB3qhq_*`, `.wtg9ga_*`, `.hHd-Xa_*`). Major upstream host sidebar redesigns may require plugin updates; switching to **Workspaces View** always restores the unmodified native UI.
 - **Scope notes**:
   - `capabilities.awaitedWork` is `false`; live running status uses native Host runtime/queue signals.
   - Large-scale `1000`-root / `200`-member projections are verified via synthetic benchmarks rather than production telemetry.
@@ -131,7 +131,7 @@ Built for responsiveness and state safety under concurrent sessions: **O(1) incr
 - `typert.js`: Strict Typert Host contribution (`unary` + `stream`).
 - `client.js`: Browser Remote mount, stream lifecycle, sidebar React UI, native context menus, keyboard shortcuts, tooltips, and Settings integration.
 - `locale/*.json`: Localized manifest metadata across 8 languages.
-- `test/`: Unit, protocol, DOM/React (`jsdom`, strict `512MB` heap cap), and concurrency tests (`160` tests total).
+- `test/`: Unit, protocol, DOM/React (`jsdom`, strict `512MB` heap cap), and concurrency tests (`167` tests total).
 
 ## Related Projects
 

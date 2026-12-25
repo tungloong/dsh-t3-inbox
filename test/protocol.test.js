@@ -74,7 +74,7 @@ test('Package manifest keeps DSH host packages in peerDependencies, not dependen
   assert.equal(typeof pkg.dependencies?.zod, 'string');
   assert.ok(pkg.dependencies.zod.length > 0);
   assert.equal(pkg.peerDependencies?.['@deepseek-ai/cordis'], '^4.1.0');
-  const dshRange = '>=0.2.2-rc.1 <0.3.0 || >=0.2.3-rc.0 <0.3.0 || >=0.2.4-rc.0 <0.3.0 || >=0.2.5-rc.0 <0.3.0 || >=0.2.6-rc.0 <0.3.0';
+  const dshRange = '>=0.2.2-rc.1 <0.4.0-0 || >=0.2.3-rc.0 <0.4.0-0 || >=0.2.4-rc.0 <0.4.0-0 || >=0.2.5-rc.0 <0.4.0-0 || >=0.2.6-rc.0 <0.4.0-0 || >=0.3.0-rc.0 <0.4.0-0 || >=0.3.1-rc.0 <0.4.0-0 || >=0.3.2-rc.0 <0.4.0-0';
   assert.equal(pkg.engines?.dsh, dshRange);
   assert.equal(pkg.peerDependencies?.['@deepseek-ai/dsh-typert-protocol'], dshRange);
   assert.equal(typeof pkg.devDependencies?.['@deepseek-ai/cordis'], 'string');

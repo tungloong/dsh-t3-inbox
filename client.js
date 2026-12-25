@@ -5563,7 +5563,8 @@ window.__ModuleLoader__.load({
       try { return require('dsh-t3-inbox/model').applyClientRunningOverlay; } catch { return null; }
     }
     function localPendingOverlay(card, pendingInteraction) {
-      const kind = pendingInteraction === 'approval' || pendingInteraction === 'plan-review' ? 'approval' : pendingInteraction === 'question' ? 'question' : null;
+      const rawKind = typeof pendingInteraction === 'string' ? pendingInteraction : pendingInteraction?.kind;
+      const kind = rawKind === 'approval' || rawKind === 'plan-review' ? 'approval' : rawKind === 'question' ? 'question' : null;
       if (!kind) return card;
       if (card.snoozed || card.section === 'snoozed' || card.snoozeEffect?.active) return card;
       const pending = Array.isArray(card.pending) ? [...card.pending] : [];
@@ -5575,17 +5576,23 @@ window.__ModuleLoader__.load({
     function hasActiveQueuedWork(queue) {
       return Array.isArray(queue) && queue.some((item) => item?.placement !== 'context');
     }
-    function localRunningOverlay(card, sessions) {
+    function readStatusEntry(sessionStatus, sessionId) {
+      if (!sessionStatus || !sessionId) return null;
+      return typeof sessionStatus.get === 'function' ? (sessionStatus.get(sessionId) ?? null) : (sessionStatus[sessionId] ?? null);
+    }
+    function localRunningOverlay(card, sessions, sessionStatus = null) {
       if (!card || !card.running) return card;
-      if (!sessions || sessions.phase === 'pending') return card;
-      const summary = sessions.byId?.[card.sessionId];
-      if (summary?.running !== false) return card;
+      const statusEntry = readStatusEntry(sessionStatus, card.sessionId);
+      if (!statusEntry && (!sessions || sessions.phase === 'pending')) return card;
+      const rootRunning = typeof statusEntry?.running === 'boolean' ? statusEntry.running : sessions?.byId?.[card.sessionId]?.running;
+      if (rootRunning !== false) return card;
       if (hasActiveQueuedWork(card.runtime?.queue)) return card;
       const children = Array.isArray(card.members) ? card.members.slice(1) : [];
       const childRunning = children.some((member) => {
-        const childSummary = sessions.byId?.[member?.sessionId];
+        const childEntry = readStatusEntry(sessionStatus, member?.sessionId);
+        const childState = typeof childEntry?.running === 'boolean' ? childEntry.running : sessions?.byId?.[member?.sessionId]?.running;
         return Boolean(
-          childSummary?.running === true
+          childState === true
           || member?.runtime?.running
           || hasActiveQueuedWork(member?.runtime?.queue)
           || (member?.progress?.turn && !member.progress.turn.end),
@@ -5732,11 +5739,12 @@ window.__ModuleLoader__.load({
       }
       return null;
     }
-    function enrichCard(card, workspaces, sessions, phase, applyPendingOverlay, applyRunningOverlay, optimisticCards = null) {
+    function enrichCard(card, workspaces, sessions, phase, applyPendingOverlay, applyRunningOverlay, optimisticCards = null, sessionStatus = null) {
       if (!card) return null;
       const pinnedIds = workspaces?.pinnedSessionIds ?? workspaces?.pinnedIds ?? [];
       const archivedIds = workspaces?.archivedSessionIds ?? [];
       const summary = sessions?.byId?.[card.sessionId];
+      const statusEntry = readStatusEntry(sessionStatus, card.sessionId);
       const base = {
         ...card,
         pinned:pinnedIds.includes(card.sessionId),
@@ -5745,11 +5753,12 @@ window.__ModuleLoader__.load({
         workspaceTitle:workspaces?.items?.find((workspace) => workspace.workspaceId === card.workspaceId)?.title ?? card.workspaceTitle,
         canSettle:phase === 'ready' && card.canSettle,
         canSnooze:phase === 'ready' && card.canSnooze,
+        ...(statusEntry?.completionUnread === true ? { nativeUnread:true } : {}),
       };
       const overlay = typeof applyPendingOverlay === 'function' ? applyPendingOverlay : localPendingOverlay;
-      const withPending = overlay(base, summary?.pendingInteraction);
+      const withPending = overlay(base, statusEntry?.pendingInteraction ?? summary?.pendingInteraction);
       const runningOverlay = typeof applyRunningOverlay === 'function' ? applyRunningOverlay : localRunningOverlay;
-      const enriched = runningOverlay(withPending, sessions);
+      const enriched = runningOverlay(withPending, sessions, sessionStatus);
       const optimistic = optimisticCards?.[card.sessionId];
       if (optimistic && optimistic.baseRevision === card.revision) {
         return { ...enriched, ...optimistic.patch };
@@ -6732,7 +6741,7 @@ window.__ModuleLoader__.load({
     }
 
     function InboxBrowser(props) {
-      const { wide, expandSidebar, useWorkspaces, usePanelInfo, useSessions, renderFactorySlot = null, t, inbox:runtime } = props;
+      const { wide, expandSidebar, useWorkspaces, usePanelInfo, useSessions, useSessionStatus = null, renderFactorySlot = null, t, inbox:runtime } = props;
       const view = useView(runtime);
       const [filterOpen,setFilterOpen] = React.useState(false);
       const [filterHighlightIdx,setFilterHighlightIdx] = React.useState(0);
@@ -6782,6 +6791,22 @@ window.__ModuleLoader__.load({
       const workspaces = useWorkspaces((value) => value);
       const panel = usePanelInfo((value) => value);
       const sessions = useSessions((value) => value);
+      const sessionStatus = typeof useSessionStatus === 'function' ? useSessionStatus((value) => value) : null;
+      const prevNativeUnreadRef = React.useRef(new Map());
+      React.useEffect(() => {
+        if (!sessionStatus || typeof sessionStatus.entries !== 'function') return;
+        const prev = prevNativeUnreadRef.current;
+        const next = new Map();
+        for (const [id, entry] of sessionStatus.entries()) {
+          const unread = entry?.completionUnread === true;
+          next.set(id, unread);
+          if (prev.get(id) === true && !unread) runtime.noteNativeRead?.(id);
+        }
+        for (const [id, wasUnread] of prev.entries()) {
+          if (wasUnread && !next.has(id)) runtime.noteNativeRead?.(id);
+        }
+        prevNativeUnreadRef.current = next;
+      }, [sessionStatus, runtime]);
       const currentSessionId = Object.values(sessions?.byId ?? {}).find((session) => (session.retainedBy?.mainView ?? 0) > 0)?.id ?? null;
       React.useLayoutEffect(() => runtime.noteWide(wide),[wide,runtime]);
       React.useEffect(() => runtime.notePanel(panel,currentSessionId),[panel,currentSessionId,runtime]);
@@ -6958,7 +6983,7 @@ window.__ModuleLoader__.load({
       },[newMenuOpen,closeNewMenu,placeNewMenu]);
       const applyPendingOverlay = React.useMemo(() => resolvePendingOverlay(), []);
       const applyRunningOverlay = React.useMemo(() => resolveRunningOverlay(), []);
-      const cards = useWorkingGrace((view.remote?.cards ?? []).map((card) => enrichCard(card, workspaces, sessions, view.remote?.phase, applyPendingOverlay, applyRunningOverlay, view.optimisticCards)));
+      const cards = useWorkingGrace((view.remote?.cards ?? []).map((card) => enrichCard(card, workspaces, sessions, view.remote?.phase, applyPendingOverlay, applyRunningOverlay, view.optimisticCards, sessionStatus)));
       const searchRef = React.useRef(null);
       const selectedIds = view.workspaceIds?.length ? view.workspaceIds : (view.workspaceId ? [view.workspaceId] : []);
       const selectedSet = new Set(selectedIds);
@@ -8164,12 +8189,21 @@ window.__ModuleLoader__.load({
         };
         const pendingOverlay = resolvePendingOverlay();
         const runningOverlay = resolveRunningOverlay();
+        const readSessionStatus = () => {
+          const status = ctx.uiSession?.sessionStatus?.getSnapshot?.();
+          if (status) return status;
+          const pendingMap = ctx.uiSession?.pendingInteractions?.getSnapshot?.();
+          if (!pendingMap?.size) return null;
+          const derived = new Map();
+          for (const [id, pendingInteraction] of pendingMap) derived.set(id, { pendingInteraction });
+          return derived;
+        };
         let customSnoozeReturnFocus = null;
         const currentCard = (sessionId) => {
           const remote = store.getSnapshot().remote;
           const raw = remote?.cards?.find((item) => item.sessionId === sessionId) ?? null;
           if (!raw) return null;
-          return enrichCard(raw, ctx.workspaces?.list?.getSnapshot?.(), ctx.sessions?.list?.getSnapshot?.(), remote?.phase, pendingOverlay, runningOverlay);
+          return enrichCard(raw, ctx.workspaces?.list?.getSnapshot?.(), ctx.sessions?.list?.getSnapshot?.(), remote?.phase, pendingOverlay, runningOverlay, null, readSessionStatus());
         };
         const reportError = (kind, raw, opts = {}) => {
           if (raw) console.warn(`t3-inbox ${kind} failed:`, raw);
@@ -8243,8 +8277,9 @@ window.__ModuleLoader__.load({
             const snap = store.getSnapshot();
             const workspacesSnap = ctx.workspaces?.list?.getSnapshot?.();
             const sessionsSnap = ctx.sessions?.list?.getSnapshot?.();
+            const statusSnap = readSessionStatus();
             const panelSnap = ctx.layout?.panelInfo?.getSnapshot?.();
-            const rawCards = (snap.remote?.cards ?? []).map((card) => enrichCard(card, workspacesSnap, sessionsSnap, snap.remote?.phase, pendingOverlay, runningOverlay, snap.optimisticCards));
+            const rawCards = (snap.remote?.cards ?? []).map((card) => enrichCard(card, workspacesSnap, sessionsSnap, snap.remote?.phase, pendingOverlay, runningOverlay, snap.optimisticCards, statusSnap));
             const selectedWorkspaces = snap.workspaceIds?.length ? snap.workspaceIds : (snap.workspaceId ? [snap.workspaceId] : []);
             const workspaceSet = new Set(selectedWorkspaces);
             const matching = rawCards.filter((card) => (workspaceSet.size === 0 || workspaceSet.has(card.workspaceId)) && (!card.archived || card.needsYou));
@@ -8326,11 +8361,20 @@ window.__ModuleLoader__.load({
             if (patch.visited) store.set(patch);
           },
           isUnread(card) {
-            if (card.manualUnread) return true;
+            if (card.manualUnread || card.nativeUnread) return true;
             if (!card.newResult) return false;
             const completedAt = card.result?.time ?? card.sortAt;
             if (!Number.isFinite(completedAt)) return false;
             return completedAt > (store.getSnapshot().visited?.[card.sessionId] ?? 0);
+          },
+          noteNativeRead(sessionId) {
+            if (!sessionId) return;
+            const card = currentCard(sessionId);
+            const visitAt = Math.max(Date.now(), Number.isFinite(card?.result?.time) ? card.result.time : 0);
+            runtime.markVisited(sessionId, visitAt);
+            if (card?.manualUnread || card?.unreadAt) {
+              void runtime.act(card, 'clear-unread', { skipNavigation:true, silentError:true });
+            }
           },
           /** Production SessionCard corner decision (Done vs relative time). */
           cardCornerMeta(card) {
@@ -8375,6 +8419,10 @@ window.__ModuleLoader__.load({
             if (!canMarkUnreadCard(card, false)) return { committed:false };
             const completedAt = card.result?.time ?? card.sortAt ?? Date.now();
             runtime.markVisited(card.sessionId, Math.max(0, completedAt - 1));
+            const nativeStatus = ctx.uiSession?.sessionStatus;
+            if (nativeStatus?.readingReady?.getSnapshot?.() && typeof nativeStatus.mark === 'function') {
+              void nativeStatus.mark(card.sessionId, true).catch(() => {});
+            }
             return runtime.act(card,'mark-unread');
           },
           async markUnreadMany(cards) {
@@ -9150,6 +9198,8 @@ window.__ModuleLoader__.load({
         });
         registerMenu('t3inbox.unread', 350, (card) => {
           if (!card || card.archived) return [];
+          // DSH >=0.3.0 registers native session.read-state (Mark as unread / Mark as read); avoid duplicate menu item.
+          if (ctx.uiSession?.sessionStatus) return [];
           const pending = Boolean(store.getSnapshot().pendingActions[card.sessionId]);
           return [{ id:'mark-unread', label:menuText('markUnread'), icon:{key:'t3inbox.unread'}, disabled:!canMarkUnreadCard(card, pending), run:() => { void runtime.markUnread(card); } }];
         });

@@ -1130,5 +1130,52 @@ test('passive placement:"context" queue entries never classify idle threads as w
   assert.equal(overlaid.section, 'active');
 });
 
+test('DSH 0.3.0 SessionPendingInteraction objects and sessionStatus Map overlay cleanly', () => {
+  const workingCard = {
+    sessionId: 's-3',
+    section: 'working',
+    running: true,
+    waiting: false,
+    needsYou: false,
+    pending: [],
+    pendingCount: 0,
+    runtime: { running: true, queue: [], completeness: 'complete' },
+    members: [{ sessionId: 's-3', runtime: { running: true, queue: [] } }],
+  };
+  const approval = applyClientPendingOverlay(workingCard, { key: 'req-1', kind: 'approval', sessionId: 's-3' });
+  assert.equal(approval.needsYou, true);
+  assert.equal(approval.section, 'active');
+  assert.equal(approval.pending[0].kind, 'approval');
+
+  const planReview = applyClientPendingOverlay(workingCard, { key: 'req-2', kind: 'plan-review', sessionId: 's-3' });
+  assert.equal(planReview.needsYou, true);
+  assert.equal(planReview.pending[0].kind, 'approval');
+
+  const question = applyClientPendingOverlay(workingCard, { key: 'req-3', kind: 'question', sessionId: 's-3' });
+  assert.equal(question.needsYou, true);
+  assert.equal(question.pending[0].kind, 'question');
+
+  const statusMap = new Map([['s-3', { running: false, pendingInteraction: undefined, completionUnread: true, completionFailed: false }]]);
+  const stopped = applyClientRunningOverlay(workingCard, { phase: 'ready', byId: { 's-3': { running: true } } }, statusMap);
+  assert.equal(stopped.running, false);
+  assert.equal(stopped.section, 'active');
+
+  const withChild = {
+    ...workingCard,
+    members: [
+      { sessionId: 's-3', runtime: { running: false, queue: [] } },
+      { sessionId: 'c-3', runtime: { running: false, queue: [] } },
+    ],
+  };
+  const childStatusMap = new Map([
+    ['s-3', { running: false }],
+    ['c-3', { running: true }],
+  ]);
+  const waiting = applyClientRunningOverlay(withChild, { phase: 'ready', byId: { 's-3': { running: false }, 'c-3': { running: false } } }, childStatusMap);
+  assert.equal(waiting.running, true);
+  assert.equal(waiting.waiting, true);
+  assert.equal(waiting.section, 'working');
+});
+
 
 

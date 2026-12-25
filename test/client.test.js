@@ -6759,3 +6759,81 @@ test('hash-agnostic sidebar shell rules, detached startup error toast, focus-awa
   }
 });
 
+test('DSH 0.3.0 sessionStatus feeds pendingInteraction, running overlay, unread sync, and deduplicates native unread menu', async () => {
+  const env = await clientHarness(['a', 'b'], { render: true, storage: true, nativeMenus: true });
+  const oldActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  let mounted;
+  try {
+    const statusSource = source(new Map());
+    const markCalls = [];
+    const readingReady = source(true);
+    const nativeStatus = {
+      getSnapshot: statusSource.getSnapshot,
+      subscribe: statusSource.subscribe,
+      readingReady,
+      mark: async (sessionId, unread) => { markCalls.push({ sessionId, unread }); },
+    };
+    const useSessionStatus = (selector) => React.useSyncExternalStore(
+      statusSource.subscribe,
+      () => selector(statusSource.getSnapshot()),
+      () => selector(statusSource.getSnapshot()),
+    );
+
+    // 1. Before attaching 0.3.0 uiSession.sessionStatus (DSH 0.2.2 mode), t3inbox.unread stays in native target:'session' menu.
+    const unreadReg = env.menuRegistrations.find((reg) => reg.id === 't3inbox.unread');
+    assert.equal(Boolean(unreadReg), true);
+    const legacyMenuItems = unreadReg.resolve({ sessionId: 'b' });
+    assert.equal(legacyMenuItems.length, 1);
+    assert.equal(legacyMenuItems[0].id, 'mark-unread');
+
+    // 2. Once 0.3.0 ctx.uiSession.sessionStatus is present, t3inbox.unread omits duplicate native target:'session' item.
+    env.ctx.uiSession = { sessionStatus: nativeStatus };
+    const v03MenuItems = unreadReg.resolve({ sessionId: 'b' });
+    assert.equal(v03MenuItems.length, 0);
+
+    // Mark both cards visited initially so neither shows Done yet.
+    const futureVisit = Date.now() + 60_000;
+    env.runtime.markVisited('a', futureVisit);
+    env.runtime.markVisited('b', futureVisit);
+
+    mounted = await mountBrowser(env, { t: enTranslator(env), useSessionStatus });
+
+    // 3. 0.3.0 SessionPendingInteraction object surfaces Approval badge on card b even when sessions.byId lacks pendingInteraction.
+    await act(async () => {
+      statusSource.set(new Map([
+        ['b', { running: true, pendingInteraction: { key: 'req-1', kind: 'approval', sessionId: 'b' }, completionUnread: false, completionFailed: false }],
+      ]));
+    });
+    const bStatusAfterApproval = document.querySelector('.t3i-item[data-session-id="b"] .t3i-status')?.textContent ?? '';
+    assert.equal(bStatusAfterApproval, 'Approval');
+
+    // 4. 0.3.0 completionUnread=true lights up unread on card b; transition true->false clears unread cleanly.
+    await act(async () => {
+      statusSource.set(new Map([
+        ['b', { running: false, pendingInteraction: undefined, completionUnread: true, completionFailed: false }],
+      ]));
+    });
+    assert.equal(document.querySelector('.t3i-item[data-session-id="b"]')?.getAttribute('data-unread'), 'true');
+    assert.equal(document.querySelector('.t3i-item[data-session-id="b"] .t3i-status')?.textContent ?? '', 'Done');
+
+    await act(async () => {
+      statusSource.set(new Map([
+        ['b', { running: false, pendingInteraction: undefined, completionUnread: false, completionFailed: false }],
+      ]));
+    });
+    assert.equal(document.querySelector('.t3i-item[data-session-id="b"]')?.getAttribute('data-unread'), null);
+
+    // 5. runtime.markUnread mirrors to native sessionStatus.mark(id, true) when readingReady is true.
+    const cardB = env.runtime.store.getSnapshot().remote.cards.find((c) => c.sessionId === 'b');
+    await act(async () => {
+      await env.runtime.markUnread(cardB);
+    });
+    assert.deepEqual(markCalls, [{ sessionId: 'b', unread: true }]);
+  } finally {
+    if (mounted) await act(async () => { mounted.root.unmount(); });
+    globalThis.IS_REACT_ACT_ENVIRONMENT = oldActEnvironment;
+    env.dispose();
+  }
+});
+
